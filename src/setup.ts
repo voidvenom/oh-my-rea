@@ -8,16 +8,17 @@
  * and never sends anything but the public package name to the npm registry.
  */
 import { execFile, spawn, spawnSync } from "node:child_process";
-import { readFileSync, statSync } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { padEndAnsi, visibleWidth } from "./ansi.js";
 import { resolveReaEnv } from "./env.js";
 import type { I18n, LocalizedMessage } from "./i18n/index.js";
-import { reaInvocation, resolveReaLauncher } from "./reaLauncher.js";
-import { npmInvocation, reaConfigPath } from "./platform.js";
+import { reaCheckoutRoot, reaInvocation, resolveReaLauncher, type ReaLauncher, type ReaLauncherSource } from "./reaLauncher.js";
+import { findOnPath, npmInvocation, reaConfigPath } from "./platform.js";
 import { replaceFile } from "./platformFs.js";
 import { VERSION } from "./version.js";
 
@@ -25,6 +26,7 @@ export { findOnPath } from "./reaLauncher.js";
 
 export const OMR_PACKAGE = "oh-my-rea";
 export const REA_PACKAGE = "rea-agents";
+export const REA_RELEASES_BASE_URL = "https://github.com/morluto/rea/releases/tag/rea-agents-";
 /** `engines.node` of rea-agents; omr refuses to install a REA the running Node cannot start. */
 const REA_NODE_RANGES: readonly [number, number, number][] = [[22, 23, 4], [24, 22, 1]];
 const REA_NODE_MIN_MAJOR = 26;
@@ -49,6 +51,99 @@ export const parseVersion = (raw: string): Version | null => {
 export const compareVersions = (a: Version, b: Version): number =>
   a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
 
+export const reaReleaseUrl = (version: string): string =>
+  `${REA_RELEASES_BASE_URL}${version}`;
+
+export const isMajorUpgrade = (installed: string, latest: string): boolean => {
+  const from = parseVersion(installed);
+  const to = parseVersion(latest);
+  return from !== null && to !== null && to[0] > from[0];
+};
+
+const omrPackageRoot = (): string => {
+  const raw = dirname(dirname(fileURLToPath(import.meta.url)));
+  try { return realpathSync(raw); } catch { return raw; }
+};
+
+/** True when omr itself is running from a local git checkout rather than an installed package. */
+export const isOmrCheckout = (root: string = omrPackageRoot()): boolean =>
+  !/(?:^|[/\\])node_modules(?:[/\\]|$)/i.test(root) && existsSync(join(root, ".git"));
+
+const shellDirArg = (dir: string): string =>
+  (/\s/.test(dir) ? JSON.stringify(dir) : dir);
+
+export const checkoutUpdateCommand = (dir: string, installCmd: "npm ci" | "npm install"): string =>
+  `cd ${shellDirArg(dir)} && git pull && ${installCmd} && npm run build`;
+
+const realpathSafeSync = (target: string): string => {
+  try { return realpathSync(target); } catch { return target; }
+};
+
+const realpathSafe = async (target: string): Promise<string> => {
+  try { return await realpath(target); } catch { return target; }
+};
+
+const sameBinaryPath = (a: string, b: string): boolean =>
+  realpathSafeSync(a) === realpathSafeSync(b);
+
+const reaPackageJsonPath = (resolvedEntry: string): string | null => {
+  const file = basename(resolvedEntry);
+  const parent = dirname(resolvedEntry);
+  if (!/^rea\.mjs$/i.test(file) || !/^scripts$/i.test(basename(parent))) return null;
+  return join(dirname(parent), "package.json");
+};
+
+const parseReaPackageVersion = (raw: string): string | null => {
+  try {
+    const pkg = JSON.parse(raw) as { name?: unknown; version?: unknown };
+    if (pkg.name !== REA_PACKAGE || typeof pkg.version !== "string") return null;
+    return parseVersion(pkg.version)?.join(".") ?? null;
+  } catch {
+    return null;
+  }
+};
+
+const reaEntryPath = (launcherPath: string): string => {
+  const invocation = reaInvocation(launcherPath, []);
+  const entry = invocation?.args[0];
+  return entry && /\.(?:mjs|cjs|js)$/i.test(entry) ? entry : launcherPath;
+};
+
+const readReaPackageVersionSync = (launcherPath: string): string | null => {
+  const pkgPath = reaPackageJsonPath(realpathSafeSync(reaEntryPath(launcherPath)));
+  if (!pkgPath) return null;
+  try {
+    return parseReaPackageVersion(readFileSync(pkgPath, "utf8"));
+  } catch {
+    return null;
+  }
+};
+
+const readReaPackageVersion = async (launcherPath: string): Promise<string | null> => {
+  const pkgPath = reaPackageJsonPath(await realpathSafe(reaEntryPath(launcherPath)));
+  if (!pkgPath) return null;
+  try {
+    return parseReaPackageVersion(await readFile(pkgPath, "utf8"));
+  } catch {
+    return null;
+  }
+};
+
+const reaSourceKey = (source: ReaLauncherSource): "setup.sourceEnv" | "setup.sourceCheckout" | "setup.sourcePath" =>
+  source === "env" ? "setup.sourceEnv" : source === "checkout" ? "setup.sourceCheckout" : "setup.sourcePath";
+
+export const formatReaIdentity = (
+  rea: { readonly serverVersion?: string | null | undefined; readonly launcher?: ReaLauncher | undefined },
+  t: I18n["t"],
+): string | null => {
+  const version = rea.serverVersion?.trim() || null;
+  const launcher = rea.launcher;
+  if (!version && !launcher) return null;
+  if (!launcher) return version;
+  const origin = `${t(reaSourceKey(launcher.source))}, ${launcher.path}`;
+  return version ? `${version} (${origin})` : `(${origin})`;
+};
+
 /** `^22.23.4 || ^24.22.1 || >=26.12.1` */
 export const nodeSatisfiesRea = (node: Version): boolean => {
   if (node[0] >= REA_NODE_MIN_MAJOR) return node[0] > REA_NODE_MIN_MAJOR || compareVersions(node, REA_NODE_MIN_MAJOR_RANGE) >= 0;
@@ -58,7 +153,7 @@ export const nodeSatisfiesRea = (node: Version): boolean => {
 export const NODE_REQUIREMENT = "Node ^22.23.4, ^24.22.1 or >=26.12.1";
 
 export type ReaStatus =
-  | { readonly state: "ok"; readonly version: string | null; readonly source: "env" | "checkout" | "path" }
+  | { readonly state: "ok"; readonly version: string | null; readonly source: ReaLauncherSource }
   | { readonly state: "missing" };
 
 /** Blocking `rea --version`; ~1 s because REA itself is a large Node app. Never call it on the launch path. */
@@ -97,7 +192,7 @@ const readReaVersionAsync = (command: string, env: NodeJS.ProcessEnv): Promise<s
   });
 
 /**
- * Resolves REA the same way `Rea.connect` launches it: env override, sibling checkout, then PATH.
+ * Resolves REA the same way `Rea.connect` launches it: env override, PATH, then sibling checkout fallback.
  * Fast and synchronous: PATH is searched, not executed. The version of a PATH install comes from the
  * update cache (keyed by binary path + mtime) and is `null` until a background refresh has recorded it.
  * A broken-but-present `rea` is therefore reported by the MCP connect error instead of by an upfront probe.
@@ -105,7 +200,8 @@ const readReaVersionAsync = (command: string, env: NodeJS.ProcessEnv): Promise<s
 export const detectRea = (env: NodeJS.ProcessEnv = process.env): ReaStatus => {
   const launcher = resolveReaLauncher(env);
   if (!launcher) return { state: "missing" };
-  const version = launcher.source === "path" ? cachedReaVersion(env, launcher.path) : null;
+  const version = cachedReaVersion(env, launcher.path) ??
+    (launcher.source === "checkout" ? readReaPackageVersionSync(launcher.path) : null);
   return { state: "ok", version, source: launcher.source };
 };
 
@@ -113,30 +209,49 @@ export const detectRea = (env: NodeJS.ProcessEnv = process.env): ReaStatus => {
 export const detectReaExact = (env: NodeJS.ProcessEnv = process.env): ReaStatus => {
   const launcher = resolveReaLauncher(env);
   if (!launcher) return { state: "missing" };
-  if (launcher.source !== "path") return { state: "ok", version: null, source: launcher.source };
-  const version = readReaVersion(launcher.path, env);
-  return version === undefined ? { state: "missing" } : { state: "ok", version, source: "path" };
+  if (launcher.source === "path") {
+    const version = readReaPackageVersionSync(launcher.path) ?? readReaVersion(launcher.path, env);
+    return version === undefined ? { state: "missing" } : { state: "ok", version, source: "path" };
+  }
+  const version = readReaPackageVersionSync(launcher.path) ?? readReaVersion(launcher.path, env) ?? null;
+  return { state: "ok", version, source: launcher.source };
 };
 
 // ── update cache ──────────────────────────────────────────────────────────────
 
+interface CachedReaBinary {
+  path: string;
+  mtimeMs: number;
+  version: string;
+}
+
 interface UpdateCache {
   checkedAt: number;
   latest: Partial<Record<typeof OMR_PACKAGE | typeof REA_PACKAGE, string>>;
-  /** Installed REA version, valid while the binary at `path` still has this `mtimeMs`. */
-  rea?: { path: string; mtimeMs: number; version: string };
+  /** Installed REA version for the active launcher, valid while `path` still has this `mtimeMs`. */
+  rea?: CachedReaBinary;
+  /** Installed PATH REA version when a checkout or env override shadows PATH. */
+  pathRea?: CachedReaBinary;
 }
 
 const cachePath = (env: NodeJS.ProcessEnv = process.env): string =>
   reaConfigPath(env, ["omr-update.json"]);
 
+const isValidCachedRea = (rea: unknown): rea is CachedReaBinary => {
+  const r = rea as Partial<CachedReaBinary> | undefined;
+  return Boolean(r && typeof r.path === "string" && typeof r.mtimeMs === "number" && typeof r.version === "string");
+};
+
 const parseCache = (text: string): UpdateCache | null => {
   try {
     const raw = JSON.parse(text) as Partial<UpdateCache>;
     if (typeof raw.checkedAt !== "number" || typeof raw.latest !== "object" || raw.latest === null) return null;
-    const rea = raw.rea;
-    const validRea = rea && typeof rea.path === "string" && typeof rea.mtimeMs === "number" && typeof rea.version === "string";
-    return { checkedAt: raw.checkedAt, latest: raw.latest, ...(validRea ? { rea } : {}) };
+    return {
+      checkedAt: raw.checkedAt,
+      latest: raw.latest,
+      ...(isValidCachedRea(raw.rea) ? { rea: raw.rea } : {}),
+      ...(isValidCachedRea(raw.pathRea) ? { pathRea: raw.pathRea } : {}),
+    };
   } catch {
     return null;
   }
@@ -189,19 +304,26 @@ const refreshCache = async (
   previous: UpdateCache | null = null,
   refreshRegistry = true,
   reaProbe?: { path: string; mtimeMs: number },
+  pathProbe?: { path: string; mtimeMs: number },
+  preservePathRea?: CachedReaBinary,
 ): Promise<UpdateCache> => {
-  const [[omr, rea], installed] = await Promise.all([
+  const [[omr, rea], installed, pathInstalled] = await Promise.all([
     refreshRegistry ? Promise.all([fetchLatest(env, OMR_PACKAGE), fetchLatest(env, REA_PACKAGE)]) : [null, null],
     reaProbe ? readReaVersionAsync(reaProbe.path, env) : null,
+    pathProbe ? readReaVersionAsync(pathProbe.path, env) : null,
   ]);
   const latest: UpdateCache["latest"] = { ...previous?.latest };
   if (omr) latest[OMR_PACKAGE] = omr;
   if (rea) latest[REA_PACKAGE] = rea;
   const installedRea = reaProbe && installed ? { ...reaProbe, version: installed } : previous?.rea;
+  const installedPathRea = pathProbe && pathInstalled
+    ? { ...pathProbe, version: pathInstalled }
+    : (preservePathRea ?? previous?.pathRea);
   const cache: UpdateCache = {
     checkedAt: refreshRegistry ? Date.now() : previous?.checkedAt ?? 0,
     latest,
     ...(installedRea ? { rea: installedRea } : {}),
+    ...(installedPathRea ? { pathRea: installedPathRea } : {}),
   };
   await writeCache(env, cache);
   return cache;
@@ -217,8 +339,12 @@ const mtimeOf = (path: string): number | null => {
 
 const cachedReaVersion = (env: NodeJS.ProcessEnv, path: string): string | null => {
   try {
-    const rea = parseCache(readFileSync(cachePath(env), "utf8"))?.rea;
-    return rea && rea.path === path && rea.mtimeMs === mtimeOf(path) ? rea.version : null;
+    const parsed = parseCache(readFileSync(cachePath(env), "utf8"));
+    const mtimeMs = mtimeOf(path);
+    if (mtimeMs === null) return null;
+    if (parsed?.rea && parsed.rea.path === path && parsed.rea.mtimeMs === mtimeMs) return parsed.rea.version;
+    if (parsed?.pathRea && parsed.pathRea.path === path && parsed.pathRea.mtimeMs === mtimeMs) return parsed.pathRea.version;
+    return null;
   } catch {
     return null;
   }
@@ -235,6 +361,12 @@ export interface OutdatedPackage {
   readonly name: "omr" | "rea";
   readonly installed: string;
   readonly latest: string;
+  readonly major?: boolean | undefined;
+  readonly releaseUrl?: string | undefined;
+  readonly source?: ReaLauncherSource | undefined;
+  readonly location?: string | undefined;
+  readonly shadowedPathVersion?: string | undefined;
+  readonly checkout?: boolean | undefined;
 }
 
 /** Packages with a newer registry release; shown as a boxed notice in the TUI and one line elsewhere. */
@@ -246,23 +378,109 @@ const pendingRefreshes = new Map<string, Promise<UpdateCache>>();
 
 const english = async (): Promise<I18n> => (await import("./i18n/index.js")).englishI18n();
 
-const outdatedPackages = (cache: UpdateCache | null, installedRea: string | null): UpdateInfo | null => {
-  if (!cache) return null;
+const reaLocation = (launcher: ReaLauncher): string =>
+  launcher.source === "checkout" ? reaCheckoutRoot(launcher.path) : launcher.path;
+
+interface ActiveReaState {
+  readonly launcher: ReaLauncher;
+  readonly version: string | null;
+  readonly shadowedPathVersion: string | null;
+}
+
+const outdatedPackages = (
+  cache: UpdateCache | null,
+  activeRea: ActiveReaState | null,
+  omrCheckout = isOmrCheckout(),
+): UpdateInfo | null => {
   const packages: OutdatedPackage[] = [];
-  const omr = cache.latest[OMR_PACKAGE];
-  if (omr && isNewer(omr, VERSION)) packages.push({ name: "omr", installed: VERSION, latest: omr });
-  const rea = cache.latest[REA_PACKAGE];
-  if (rea && installedRea && isNewer(rea, installedRea)) packages.push({ name: "rea", installed: installedRea, latest: rea });
+  const omr = cache?.latest[OMR_PACKAGE];
+  if (omr && isNewer(omr, VERSION)) {
+    packages.push({
+      name: "omr",
+      installed: VERSION,
+      latest: omr,
+      major: isMajorUpgrade(VERSION, omr),
+      ...(omrCheckout ? { checkout: true, location: omrPackageRoot() } : {}),
+    });
+  }
+  if (activeRea?.version) {
+    const { launcher, version } = activeRea;
+    const latestRea = cache?.latest[REA_PACKAGE];
+    const shadow = launcher.source !== "path" && activeRea.shadowedPathVersion && isNewer(activeRea.shadowedPathVersion, version)
+      ? activeRea.shadowedPathVersion
+      : undefined;
+    const registryNewer = Boolean(latestRea && isNewer(latestRea, version));
+    const targetLatest = registryNewer ? latestRea! : shadow;
+    if (targetLatest) {
+      packages.push({
+        name: "rea",
+        installed: version,
+        latest: targetLatest,
+        major: isMajorUpgrade(version, targetLatest),
+        releaseUrl: reaReleaseUrl(targetLatest),
+        source: launcher.source,
+        ...(launcher.source !== "path" ? { location: reaLocation(launcher) } : {}),
+        ...(shadow ? { shadowedPathVersion: shadow } : {}),
+      });
+    }
+  }
   return packages.length > 0 ? { packages } : null;
 };
 
 const sameUpdate = (a: UpdateInfo | null, b: UpdateInfo | null): boolean =>
   JSON.stringify(a?.packages ?? []) === JSON.stringify(b?.packages ?? []);
 
-export const updateNoticeText = (info: UpdateInfo, t: I18n["t"]): string =>
-  t("setup.updateAvailable", {
-    packages: info.packages.map((pkg) => `${pkg.name} ${pkg.installed} → ${pkg.latest}`).join(", "),
-  });
+export const updateNoticeText = (info: UpdateInfo, t: I18n["t"]): string => {
+  const packages = info.packages.map((pkg) => {
+    const tags: string[] = [];
+    if (pkg.name === "rea" && (pkg.source === "checkout" || pkg.source === "env")) {
+      const origin = t(reaSourceKey(pkg.source));
+      tags.push(pkg.shadowedPathVersion ? `${origin}; PATH ${pkg.shadowedPathVersion}` : origin);
+    }
+    if (pkg.major ?? isMajorUpgrade(pkg.installed, pkg.latest)) {
+      tags.push(t("update.majorShort"));
+    }
+    const suffix = tags.length > 0 ? ` (${tags.join(", ")})` : "";
+    return `${pkg.name} ${pkg.installed} → ${pkg.latest}${suffix}`;
+  }).join(", ");
+
+  const hasOmr = info.packages.some((pkg) => pkg.name === "omr");
+  const hasNpmUpdatable = info.packages.some((pkg) =>
+    (pkg.name === "omr" && !pkg.checkout) || (pkg.name === "rea" && (!pkg.source || pkg.source === "path")));
+  const reaPkg = info.packages.find((pkg) => pkg.name === "rea");
+  const reaUrl = reaPkg ? (reaPkg.releaseUrl ?? reaReleaseUrl(reaPkg.latest)) : null;
+
+  if (hasNpmUpdatable) {
+    if (hasOmr) {
+      const base = t("setup.updateAvailable", { packages });
+      return reaUrl ? `${base} · ${reaUrl}` : base;
+    }
+    return t("setup.updateAvailableRea", { packages, url: reaUrl ?? "" });
+  }
+
+  let action: string;
+  if (reaPkg?.source === "checkout" && reaPkg.location) {
+    action = checkoutUpdateCommand(reaPkg.location, "npm ci");
+  } else if (reaPkg?.source === "env") {
+    action = t("update.envAction");
+  } else {
+    const omrPkg = info.packages.find((pkg) => pkg.name === "omr");
+    action = omrPkg?.location ? checkoutUpdateCommand(omrPkg.location, "npm install") : "git pull && npm install && npm run build";
+  }
+  const base = t("setup.updateAvailableManual", { packages, action });
+  return reaUrl ? `${base} · ${reaUrl}` : base;
+};
+
+const matchCachedBinary = (
+  cache: UpdateCache | null,
+  path: string | undefined,
+  mtimeMs: number | null,
+): string | null => {
+  if (!cache || !path || mtimeMs === null) return null;
+  if (cache.rea && cache.rea.path === path && cache.rea.mtimeMs === mtimeMs) return cache.rea.version;
+  if (cache.pathRea && cache.pathRea.path === path && cache.pathRea.mtimeMs === mtimeMs) return cache.pathRea.version;
+  return null;
+};
 
 /**
  * Starts an update check without waiting on the network. `cached` is what the last check
@@ -278,28 +496,100 @@ const startUpdateCheck = async (
   // A future timestamp (clock moved back) counts as stale, so it cannot suppress checks.
   const age = cache ? Date.now() - cache.checkedAt : Number.POSITIVE_INFINITY;
   const needsRegistry = age < 0 || age >= MIN_CHECK_INTERVAL_MS;
-  // A registry update can only update the active PATH install.
   const launcher = resolveReaLauncher(env);
-  const path = launcher?.source === "path" ? launcher.path : undefined;
-  const mtimeMs = path ? await stat(path).then((info) => info.mtimeMs, () => null) : null;
-  const installedFrom = (next: UpdateCache | null): string | null => {
-    const rea = next?.rea;
-    return rea && rea.path === path && rea.mtimeMs === mtimeMs ? rea.version : null;
+  const path = launcher?.path;
+  const [mtimeMs, activePkgVersion] = path
+    ? await Promise.all([stat(path).then((info) => info.mtimeMs, () => null), readReaPackageVersion(path)])
+    : [null, null];
+
+  const pathCandidate = launcher && launcher.source !== "path" ? findOnPath("rea", env) : undefined;
+  const distinctPath = pathCandidate && launcher && !sameBinaryPath(pathCandidate, launcher.path)
+    ? pathCandidate
+    : undefined;
+  const [pathMtimeMs, pathPkgVersion] = distinctPath
+    ? await Promise.all([stat(distinctPath).then((info) => info.mtimeMs, () => null), readReaPackageVersion(distinctPath)])
+    : [null, null];
+
+  const activeState = (next: UpdateCache | null): ActiveReaState | null => {
+    if (!launcher) return null;
+    const version = activePkgVersion ?? matchCachedBinary(next, path, mtimeMs);
+    const shadowedPathVersion = distinctPath
+      ? (pathPkgVersion ?? matchCachedBinary(next, distinctPath, pathMtimeMs))
+      : null;
+    return { launcher, version, shadowedPathVersion };
   };
-  const installed = installedFrom(cache);
-  const cached = outdatedPackages(cache, installed);
-  const probe = path && mtimeMs !== null && !installed ? { path, mtimeMs } : undefined;
+
+  const omrCheckout = isOmrCheckout();
+  const cached = outdatedPackages(cache, activeState(cache), omrCheckout);
+  const reaProbe = path && mtimeMs !== null && !activePkgVersion && !matchCachedBinary(cache, path, mtimeMs)
+    ? { path, mtimeMs }
+    : undefined;
+  const pathProbe = distinctPath && pathMtimeMs !== null && !pathPkgVersion && !matchCachedBinary(cache, distinctPath, pathMtimeMs)
+    ? { path: distinctPath, mtimeMs: pathMtimeMs }
+    : undefined;
+  const preservePathRea = !pathProbe && distinctPath && cache?.rea && cache.rea.path === distinctPath && pathMtimeMs !== null && cache.rea.mtimeMs === pathMtimeMs
+    ? cache.rea
+    : undefined;
+
   const key = cachePath(env);
   let refresh = pendingRefreshes.get(key);
-  if (!refresh && (needsRegistry || probe)) {
-    refresh = refreshCache(env, cache, needsRegistry, probe);
+  if (!refresh && (needsRegistry || reaProbe || pathProbe)) {
+    refresh = refreshCache(env, cache, needsRegistry, reaProbe, pathProbe, preservePathRea);
     pendingRefreshes.set(key, refresh);
     void refresh.finally(() => pendingRefreshes.delete(key)).catch(() => {});
   }
   const refreshed = refresh
-    ? refresh.then((next) => outdatedPackages(next, installedFrom(next)), () => cached)
+    ? refresh.then((next) => outdatedPackages(next, activeState(next), omrCheckout), () => cached)
     : Promise.resolve(cached);
   return { cached, refreshed };
+};
+
+/**
+ * Records the authoritative REA version learned from the MCP `initialize` handshake and returns
+ * any update/shadow notice that becomes determinable with that version.
+ */
+export const recordConnectedReaVersion = async (
+  env: NodeJS.ProcessEnv,
+  launcher: ReaLauncher | undefined,
+  serverVersion: string | null | undefined,
+): Promise<UpdateInfo | null> => {
+  if (!launcher || !serverVersion) return null;
+  if (env["OMR_NO_UPDATE_CHECK"] === "1" || env["CI"]) return null;
+  const parsed = parseVersion(serverVersion);
+  if (!parsed) return null;
+  const version = parsed.join(".");
+  const [cache, mtimeMs] = await Promise.all([
+    readCache(env),
+    stat(launcher.path).then((info) => info.mtimeMs, () => null),
+  ]);
+  let nextCache = cache;
+  if (mtimeMs !== null) {
+    const unchanged = cache?.rea?.path === launcher.path && cache.rea.mtimeMs === mtimeMs && cache.rea.version === version;
+    if (!unchanged) {
+      const preservePathRea = cache?.rea && cache.rea.path !== launcher.path && launcher.source !== "path"
+        ? cache.rea
+        : undefined;
+      nextCache = {
+        checkedAt: cache?.checkedAt ?? 0,
+        latest: { ...cache?.latest },
+        rea: { path: launcher.path, mtimeMs, version },
+        ...(cache?.pathRea ? { pathRea: cache.pathRea } : preservePathRea ? { pathRea: preservePathRea } : {}),
+      };
+      await writeCache(env, nextCache);
+    }
+  }
+  let shadowedPathVersion: string | null = null;
+  if (launcher.source !== "path") {
+    const pathCandidate = findOnPath("rea", env);
+    if (pathCandidate && !sameBinaryPath(pathCandidate, launcher.path)) {
+      const [pathMtimeMs, pathPkgVersion] = await Promise.all([
+        stat(pathCandidate).then((info) => info.mtimeMs, () => null),
+        readReaPackageVersion(pathCandidate),
+      ]);
+      shadowedPathVersion = pathPkgVersion ?? matchCachedBinary(nextCache, pathCandidate, pathMtimeMs);
+    }
+  }
+  return outdatedPackages(nextCache, { launcher, version, shadowedPathVersion });
 };
 
 /**
@@ -348,11 +638,11 @@ export const announceRelease = async (
 
 // ── install / update ──────────────────────────────────────────────────────────
 
-const npmInstallGlobal = (spec: string): Promise<number> =>
+const npmInstallGlobal = (spec: string, env: NodeJS.ProcessEnv = process.env): Promise<number> =>
   new Promise((resolve) => {
-    const invocation = npmInvocation(["install", "--global", spec]);
+    const invocation = npmInvocation(["install", "--global", spec], env);
     if (!invocation) { resolve(127); return; }
-    const child = spawn(invocation.command, invocation.args, { stdio: "inherit" });
+    const child = spawn(invocation.command, invocation.args, { env, stdio: "inherit" });
     child.once("error", () => resolve(127));
     child.once("close", (code) => resolve(code ?? 1));
   });
@@ -399,7 +689,7 @@ export const ensureRea = async (env: NodeJS.ProcessEnv = process.env, language =
     process.stdout.write(`${t("setup.skipped")}\n`);
     return 1;
   }
-  const code = await npmInstallGlobal(REA_PACKAGE);
+  const code = await npmInstallGlobal(REA_PACKAGE, env);
   if (code !== 0 || detectRea(env).state !== "ok") {
     error(`${t("setup.installFailed", { code })}\n${t("setup.permission")}`);
     return 1;
@@ -427,32 +717,84 @@ export const runSetup = async (env: NodeJS.ProcessEnv = process.env, language?: 
   return 0;
 };
 
+const higherVersion = (a: string | null | undefined, b: string | null | undefined): string | null => {
+  const va = a ? parseVersion(a) : null;
+  const vb = b ? parseVersion(b) : null;
+  if (!va && !vb) return null;
+  if (!va) return b ?? null;
+  if (!vb) return a ?? null;
+  return compareVersions(va, vb) >= 0 ? a! : b!;
+};
+
 /** `omr update`: bring omr and REA to the latest npm release. */
-export const runUpdate = async (env: NodeJS.ProcessEnv = process.env, language?: I18n): Promise<number> => {
+export const runUpdate = async (
+  env: NodeJS.ProcessEnv = process.env,
+  language?: I18n,
+  options: { readonly omrRoot?: string } = {},
+): Promise<number> => {
   const i18n = language ?? await english();
   const { t } = i18n;
+  const omrRoot = options.omrRoot ?? omrPackageRoot();
+  const omrCheckout = isOmrCheckout(omrRoot);
   const cache = await refreshCache(env, await readCache(env));
   const rea = detectReaExact(env);
+  const launcher = resolveReaLauncher(env);
   const targets: { name: string; spec: string; from: string }[] = [];
+  const manualNotes: string[] = [];
+
   const latestOmr = cache.latest[OMR_PACKAGE];
-  if (isNewer(latestOmr, VERSION)) targets.push({ name: "omr", spec: `${OMR_PACKAGE}@latest`, from: VERSION });
+  if (isNewer(latestOmr, VERSION)) {
+    if (omrCheckout) {
+      manualNotes.push(t("setup.updateCheckoutOmr", { from: VERSION, to: latestOmr!, root: shellDirArg(omrRoot) }));
+    } else {
+      targets.push({ name: "omr", spec: `${OMR_PACKAGE}@latest`, from: VERSION });
+    }
+  }
+
   const latestRea = cache.latest[REA_PACKAGE];
   if (rea.state === "ok" && rea.source === "path" && isNewer(latestRea, rea.version)) {
     targets.push({ name: "rea", spec: `${REA_PACKAGE}@latest`, from: rea.version ?? "?" });
+  } else if (rea.state === "ok" && (rea.source === "checkout" || rea.source === "env") && launcher) {
+    const pathCandidate = findOnPath("rea", env);
+    const pathVersion = pathCandidate && !sameBinaryPath(pathCandidate, launcher.path)
+      ? (readReaPackageVersionSync(pathCandidate) ?? readReaVersion(pathCandidate, env) ?? null)
+      : null;
+    const bestAvailable = higherVersion(latestRea, pathVersion);
+    const hasUpdate = rea.version ? isNewer(bestAvailable ?? undefined, rea.version) : Boolean(pathVersion);
+    if (hasUpdate && bestAvailable) {
+      const location = reaLocation(launcher);
+      const shadow = pathVersion && (!rea.version || isNewer(pathVersion, rea.version))
+        ? t("setup.updateShadowPath", { version: pathVersion })
+        : "";
+      const key = rea.source === "checkout" ? "setup.updateCheckoutRea" : "setup.updateEnvRea";
+      manualNotes.push(t(key, {
+        from: rea.version ?? "?",
+        to: bestAvailable,
+        location: rea.source === "checkout" ? shellDirArg(location) : location,
+        shadow,
+        url: reaReleaseUrl(bestAvailable),
+      }));
+    }
   }
-  if (!cache.latest[OMR_PACKAGE] && !cache.latest[REA_PACKAGE]) {
+
+  if (!cache.latest[OMR_PACKAGE] && !cache.latest[REA_PACKAGE] && manualNotes.length === 0) {
     process.stderr.write(`${t("common.error", { message: t("setup.registryError") })}\n`);
     return 1;
   }
-  if (targets.length === 0) {
+  if (targets.length === 0 && manualNotes.length === 0) {
     const packages = `omr ${VERSION}${rea.state === "ok" && rea.version ? ` · rea ${rea.version}` : ""}`;
     process.stdout.write(`${t("setup.upToDate", { packages })}\n`);
     return 0;
   }
+  for (const note of manualNotes) {
+    process.stdout.write(`${note}\n`);
+  }
+  if (targets.length === 0) return 0;
+
   let failed = false;
   for (const target of targets) {
     process.stdout.write(`${t("setup.updating", { package: target.name, from: target.from, to: target.name === "omr" ? latestOmr : latestRea })}\n`);
-    const code = await npmInstallGlobal(target.spec);
+    const code = await npmInstallGlobal(target.spec, env);
     if (code !== 0) {
       failed = true;
       const message = t("setup.updateFailed", { package: target.name, code });

@@ -2,7 +2,7 @@ import type { Client } from "@modelcontextprotocol/client";
 import type { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { reaInvocation, resolveReaLauncher } from "./reaLauncher.js";
+import { reaInvocation, resolveReaLauncher, type ReaLauncher } from "./reaLauncher.js";
 import { asRecord } from "./values.js";
 import { VERSION } from "./version.js";
 import type { ChatImageBlock } from "./model.js";
@@ -74,6 +74,8 @@ export interface ReaPort {
   readonly isClosed: boolean;
   readonly processId?: number | null | undefined;
   readonly catalogRevision?: number | undefined;
+  readonly serverVersion?: string | null | undefined;
+  readonly launcher?: ReaLauncher | undefined;
   refreshTools?(): Promise<void>;
   tools(): readonly ReaTool[];
   find(name: string): ReaTool | undefined;
@@ -244,6 +246,8 @@ export class Rea implements ReaPort {
     readonly sessionDir: string,
     readonly envSources: string[],
     private readonly releaseProcessResources: () => Promise<void>,
+    readonly serverVersion: string | null = null,
+    readonly launcher?: ReaLauncher,
   ) {
     this.byName = new Map(catalog.map((tool) => [tool.name, tool]));
   }
@@ -315,9 +319,12 @@ export class Rea implements ReaPort {
     };
     options.signal?.addEventListener("abort", abortStartup, { once: true });
     let catalog: ReaTool[];
+    let serverVersion: string | null = null;
     try {
       options.signal?.throwIfAborted();
       await client.connect(transport);
+      const rawVersion = client.getServerVersion()?.version;
+      serverVersion = typeof rawVersion === "string" && rawVersion.trim() ? rawVersion.trim() : null;
       captureProcess();
       options.signal?.throwIfAborted();
       const listed = await client.listTools();
@@ -347,6 +354,8 @@ export class Rea implements ReaPort {
       sessionDir,
       envSources,
       releaseOwned,
+      serverVersion,
+      resolved,
     );
     const connected = rea;
     client.onclose = () => {

@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { parseArgs } from "../dist/args.js";
 import {
@@ -1024,6 +1025,65 @@ describe("Cyber/RE Tool Forge (/forge), /failover, /budget, /net, and /report do
           "ev_1111111111111111111111111111111111111111111111111111111111111111",
         ),
       );
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("captures serverInfo.version on Rea.connect and surfaces REA version + source in /status and /doctor", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "omr-rea-ver-"));
+    try {
+      const fixtureServer = fileURLToPath(new URL("./fixtures/mcp-server.mjs", import.meta.url));
+      const { Rea } = await import("../dist/rea.js");
+      const connected = await Rea.connect(
+        join(tmp, "rea-session"),
+        { ...makeTestEnv(), OMR_REA_COMMAND: fixtureServer, OMR_FIXTURE_MODE: "normal" },
+        [],
+      );
+      try {
+        assert.equal(connected.serverVersion, "1.0");
+        assert.deepEqual(connected.launcher, { source: "env", path: fixtureServer });
+      } finally {
+        await connected.close();
+      }
+
+      const runCmd = async (cmdLine, json) => {
+        const out = [];
+        const err = [];
+        const code = await runOmr(launchOpts([...(json ? ["--json"] : []), cmdLine]), {
+          cwd: tmp,
+          env: makeTestEnv(),
+          sessionsRootDir: join(tmp, "sessions"),
+          connectRea: async (sessionDir) =>
+            new FakeRea(sessionDir, {
+              serverVersion: "6.8.0",
+              launcher: { source: "checkout", path: "/tmp/rea/scripts/rea.mjs" },
+            }),
+          createModelClient: () => new FakeModel([{ content: "ok" }]),
+          writeStdout: (t) => out.push(t),
+          writeStderr: (t) => err.push(t),
+        });
+        assert.equal(code, 0, err.join(""));
+        return out.join("");
+      };
+
+      const statusJson = await runCmd("/status", true);
+      const statusEvent = statusJson
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .find((e) => e.type === "command.result" && e.command === "status");
+      assert.deepEqual(statusEvent?.payload?.rea, {
+        version: "6.8.0",
+        source: "checkout",
+        path: "/tmp/rea/scripts/rea.mjs",
+      });
+
+      const statusText = await runCmd("/status", false);
+      assert.match(statusText, /REA\s+6\.8\.0 \(checkout, \/tmp\/rea\/scripts\/rea\.mjs\)/);
+
+      const doctorText = await runCmd("/doctor", false);
+      assert.match(doctorText, /REA\s+6\.8\.0 \(checkout, \/tmp\/rea\/scripts\/rea\.mjs\)/);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

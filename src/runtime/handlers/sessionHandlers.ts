@@ -19,6 +19,7 @@ import type { ModelPort } from "../../model.js";
 import { estimateSessionCostUsd } from "../../modelConfig.js";
 import { parseSessionSnapshot } from "../../broker.js";
 import { ReaLauncherMissingError } from "../../rea.js";
+import { formatReaIdentity } from "../../setup.js";
 import {
   compactJson,
   ledgerHealthLabel,
@@ -186,6 +187,10 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
       renderSession(snapshot.payload, ctx.output.i18n),
     ];
     if (reaError) lines.push(row("REA", reaError));
+    else if (ctx.rea) {
+      const reaInfo = formatReaIdentity(ctx.rea, t);
+      if (reaInfo) lines.push(row("REA", reaInfo));
+    }
     if (ctx.currentMagic) lines.push(row(t("hud.format"), ctx.currentMagic.label));
     if (ctx.activeProfile)
       lines.push(
@@ -210,6 +215,13 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
       {
         session: ctx.session.id,
         profile: ctx.activeProfile?.id ?? null,
+        rea: ctx.rea
+          ? {
+              version: ctx.rea.serverVersion ?? null,
+              source: ctx.rea.launcher?.source ?? null,
+              path: ctx.rea.launcher?.path ?? null,
+            }
+          : null,
         snapshot: snapshot.payload,
         ...(reaError ? { rea_error: reaError } : {}),
         evidence: {total_retained_records:ledger.evidence,source:ledger.health},

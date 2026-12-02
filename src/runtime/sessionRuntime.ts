@@ -140,6 +140,8 @@ export class SessionRuntime {
       get isClosed() {return raw.isClosed;},
       get processId() {return raw.processId;},
       get catalogRevision() {return raw.catalogRevision;},
+      get serverVersion() {return raw.serverVersion;},
+      get launcher() {return raw.launcher;},
       ...(raw.refreshTools ? { refreshTools: () => raw.refreshTools!() } : {}),
       tools: () => raw.tools(), find: (name) => raw.find(name), diagnostics: () => raw.diagnostics(),
       prompts: () => raw.prompts(), getPrompt: (name, args) => raw.getPrompt(name, args), close: () => raw.close(),

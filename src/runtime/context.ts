@@ -908,6 +908,16 @@ export class OmrContext {
         },
       );
       this.rea = runtime.attachRea(connection);
+      if (connection.serverVersion && connection.launcher) {
+        void import("../setup.js")
+          .then(({ recordConnectedReaVersion }) =>
+            recordConnectedReaVersion(this.env, connection.launcher, connection.serverVersion),
+          )
+          .then((info) => {
+            if (info && this.output.ui) this.output.ui.showUpdate(info);
+          })
+          .catch(() => {});
+      }
       await runtime.forge.initialize();
       await this.runtime.restoreEvidence();
       for (const id of this.runtime.importedEvidenceIds) this.evidenceSeen.add(id);

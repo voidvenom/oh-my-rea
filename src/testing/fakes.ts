@@ -15,6 +15,7 @@ import type {
   ReaTool,
 } from "../rea.js";
 import { parseEnvelope } from "../rea.js";
+import type { ReaLauncher } from "../reaLauncher.js";
 
 export interface FakeToolSpec {
   readonly name: string;
@@ -151,23 +152,29 @@ export class FakeRea implements ReaPort {
   private readonly handlers = new Map<string, FakeToolHandler>();
   readonly calls: Array<{ name: string; args: Record<string, unknown> }> = [];
 
+  readonly envSources: readonly string[];
+  readonly serverVersion: string | null | undefined;
+  readonly launcher: ReaLauncher | undefined;
+
   constructor(
     readonly sessionDir: string,
     options: {
       readonly envSources?: readonly string[];
       readonly extraTools?: readonly FakeToolSpec[];
       readonly handlers?: Readonly<Record<string, FakeToolHandler>>;
+      readonly serverVersion?: string | null;
+      readonly launcher?: ReaLauncher;
     } = {},
   ) {
     this.envSources = options.envSources ?? [];
+    this.serverVersion = options.serverVersion;
+    this.launcher = options.launcher;
     this.catalog = createFakeCatalog(options.extraTools);
     this.byName = new Map(this.catalog.map((t) => [t.name, t]));
     for (const [name, fn] of Object.entries(options.handlers ?? {})) {
       this.handlers.set(name, fn);
     }
   }
-
-  readonly envSources: readonly string[];
 
   get isClosed(): boolean {
     return this.closed;

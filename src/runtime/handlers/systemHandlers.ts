@@ -34,6 +34,7 @@ import {
   writeOperatorDirective,
 } from "../../session.js";
 import { resolveTargetPath } from "../../target.js";
+import { formatReaIdentity } from "../../setup.js";
 import { buildClipboardImageAttachment } from "../../clipboard.js";
 import type { BinaryFlowMode } from "../../tui.js";
 import { asRecord, asString } from "../../values.js";
@@ -512,8 +513,10 @@ export const registerSystemHandlers = (registry: CommandRegistry): void => {
       : t("doctor.torStandby");
     const modelInfo = ctx.modelController.modelInfo;
     const modelError = ctx.modelController.modelError;
+    const reaInfo = ctx.rea ? formatReaIdentity(ctx.rea, t) : null;
     const lines = [
       `omr ${VERSION} · ${t("doctor.backend", { tools: ctx.rea?.tools().length ?? 0, browserTools: ctx.browserManager.tools().length })}`,
+      ...(reaInfo ? [`REA  ${reaInfo}`] : []),
       renderProviders(result.payload, ctx.output.i18n),
       `${t("doctor.browser")} ${camoLabel} · ${t("doctor.local")} [${installedBrowsers || t("hud.none")}] · ${torLabel}`,
       `${t("status.environment")}  ${ctx.sources.length > 0 ? ctx.sources.join(", ") : t("doctor.shellOnly")}`,

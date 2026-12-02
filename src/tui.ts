@@ -30,7 +30,7 @@ import { summarizeToolCall } from "./broker.js";
 import { normalizeTypedAhead, takeEarlyInput } from "./earlyInput.js";
 import { I18n, type LocalizedMessage, type MessageKey } from "./i18n/index.js";
 import { ledgerHealthLabel } from "./render.js";
-import type { UpdateInfo } from "./setup.js";
+import { checkoutUpdateCommand, isMajorUpgrade, reaReleaseUrl, type UpdateInfo } from "./setup.js";
 import { linkAt, linkSpansForLines, type LinkSpan } from "./links.js";
 import {
   ClickCounter,
@@ -1187,6 +1187,7 @@ export class TerminalUi {
     const text = info.packages.map((pkg) => `${pkg.name} ${pkg.installed} → ${pkg.latest}`).join(", ");
     const existing = this.timeline.find((entry) => entry.kind === "update");
     if (existing && existing.kind === "update") {
+      if (JSON.stringify(existing.info.packages) === JSON.stringify(info.packages)) return;
       existing.info = info;
       existing.text = text;
       existing.rev += 1;
@@ -4782,7 +4783,7 @@ export class TerminalUi {
     this.frameLinks = links;
   }
 
-  /** Amber-bordered "Update Available" box: one line per outdated package, then the update command. */
+  /** Amber-bordered "Update Available" box: one line per outdated package, shadow/major hints, then actions. */
   private renderUpdateBox(info: UpdateInfo, width: number): string[] {
     const t = this.theme;
     const inner = Math.max(8, width - 4);
@@ -4794,12 +4795,84 @@ export class TerminalUi {
     const row = (content: string): string =>
       `${t.amber}│${t.reset} ${padEndAnsi(content, inner)} ${t.amber}│${t.reset}`;
     for (const pkg of info.packages) {
-      const body = this.i18n.t("update.body", { name: pkg.name, latest: pkg.latest, installed: pkg.installed });
+      const major = pkg.major ?? isMajorUpgrade(pkg.installed, pkg.latest);
+      const base = this.i18n.t("update.body", { name: pkg.name, latest: pkg.latest, installed: pkg.installed });
+      const majorSuffix = major
+        ? (pkg.name === "rea" ? this.i18n.t("update.majorTag") : `[${this.i18n.t("update.majorShort")}]`)
+        : "";
+      const body = majorSuffix ? `${base} ${majorSuffix}` : base;
       for (const line of wrapPlain(body, inner, true)) {
         out.push(row(`${t.fg}${line.replace(pkg.latest, `${t.bold}${t.fgBright}${pkg.latest}${t.reset}${t.fg}`)}${t.reset}`));
       }
+      if (pkg.name === "rea" && (pkg.source === "checkout" || pkg.source === "env") && pkg.location) {
+        const key = pkg.source === "checkout"
+          ? (pkg.shadowedPathVersion ? "update.reaShadowCheckout" : "update.reaCheckout")
+          : (pkg.shadowedPathVersion ? "update.reaShadowEnv" : "update.reaEnv");
+        const detail = this.i18n.t(key, {
+          installed: pkg.installed,
+          location: pkg.location,
+          pathVersion: pkg.shadowedPathVersion ?? "",
+        });
+        for (const line of wrapPlain(detail, inner, true)) {
+          out.push(row(`${t.muted}${line}${t.reset}`));
+        }
+      }
+      if (pkg.name === "rea") {
+        const url = pkg.releaseUrl ?? reaReleaseUrl(pkg.latest);
+        const label = this.i18n.t("update.releaseNotes");
+        const wrapped = wrapPlain(`${label} ${url}`, inner, true);
+        for (const [idx, line] of wrapped.entries()) {
+          if (idx === 0 && line.startsWith(`${label} `)) {
+            out.push(row(`${t.muted}${label}${t.reset} ${line.slice(label.length + 1)}`));
+          } else {
+            out.push(row(line));
+          }
+        }
+      }
     }
-    out.push(row(`${t.fg}${this.i18n.t("update.run")}${t.reset} ${t.neonCyan}${t.bold}omr update${t.reset}${t.muted} · /changelog${t.reset}`));
+
+    const hasOmr = info.packages.some((pkg) => pkg.name === "omr");
+    const hasNpmUpdatable = info.packages.some((pkg) =>
+      (pkg.name === "omr" && !pkg.checkout) || (pkg.name === "rea" && (!pkg.source || pkg.source === "path")));
+    const runPrefix = this.i18n.t("update.run");
+
+    if (hasNpmUpdatable) {
+      const changelog = hasOmr ? `${t.muted} · /changelog${t.reset}` : "";
+      out.push(row(`${t.fg}${runPrefix}${t.reset} ${t.neonCyan}${t.bold}omr update${t.reset}${changelog}`));
+    }
+    const reaPkg = info.packages.find((pkg) => pkg.name === "rea");
+    if (reaPkg?.source === "checkout" && reaPkg.location) {
+      const cmd = checkoutUpdateCommand(reaPkg.location, "npm ci");
+      const wrapped = wrapPlain(`${runPrefix} ${cmd}`, inner, true);
+      for (const [idx, line] of wrapped.entries()) {
+        if (idx === 0 && line.startsWith(`${runPrefix} `)) {
+          out.push(row(`${t.fg}${runPrefix}${t.reset} ${t.neonCyan}${t.bold}${line.slice(runPrefix.length + 1)}${t.reset}`));
+        } else {
+          out.push(row(`${t.neonCyan}${t.bold}${line}${t.reset}`));
+        }
+      }
+    } else if (reaPkg?.source === "env") {
+      for (const line of wrapPlain(this.i18n.t("update.envAction"), inner, true)) {
+        out.push(row(`${t.fg}${line}${t.reset}`));
+      }
+    }
+    const omrPkg = info.packages.find((pkg) => pkg.name === "omr");
+    if (!hasNpmUpdatable && omrPkg?.checkout) {
+      const cmd = omrPkg.location ? checkoutUpdateCommand(omrPkg.location, "npm install") : "git pull && npm install && npm run build";
+      const suffix = " · /changelog";
+      const wrapped = wrapPlain(`${runPrefix} ${cmd}${suffix}`, inner, true);
+      for (const [idx, line] of wrapped.entries()) {
+        const hasSuffix = idx === wrapped.length - 1 && line.endsWith(suffix);
+        const bodyLine = hasSuffix ? line.slice(0, -suffix.length) : line;
+        const tail = hasSuffix ? `${t.muted}${suffix}${t.reset}` : "";
+        if (idx === 0 && bodyLine.startsWith(`${runPrefix} `)) {
+          out.push(row(`${t.fg}${runPrefix}${t.reset} ${t.neonCyan}${t.bold}${bodyLine.slice(runPrefix.length + 1)}${t.reset}${tail}`));
+        } else {
+          out.push(row(`${t.neonCyan}${t.bold}${bodyLine}${t.reset}${tail}`));
+        }
+      }
+    }
+
     out.push(`${t.amber}╰${hline(width - 2)}╯${t.reset}`);
     return out;
   }

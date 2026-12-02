@@ -20,13 +20,29 @@ const checkoutCandidates = [
   fileURLToPath(new URL("../../rea/scripts/rea.mjs", import.meta.url)),
 ];
 
-/** Setup, update checks and MCP use the same launcher order. */
-export const resolveReaLauncher = (env: NodeJS.ProcessEnv) => {
+export type ReaLauncherSource = "env" | "checkout" | "path";
+
+export interface ReaLauncher {
+  readonly path: string;
+  readonly source: ReaLauncherSource;
+}
+
+/** Setup, update checks and MCP use the same launcher order: explicit env override, PATH install, then sibling checkout fallback. */
+export const resolveReaLauncher = (env: NodeJS.ProcessEnv): ReaLauncher | undefined => {
   const override = envValue(env, "OMR_REA_COMMAND");
   if (override) return { path: process.platform === "win32" && !hostPath().isAbsolute(override)
-    ? findOnPath(override, env) ?? override : override, source: "env" as const };
-  const checkout = checkoutCandidates.find(candidate => existsSync(candidate));
-  if (checkout) return { path: checkout, source: "checkout" as const };
+    ? findOnPath(override, env) ?? override : override, source: "env" };
   const installed = findOnPath("rea", env);
-  return installed ? { path: installed, source: "path" as const } : undefined;
+  if (installed) return { path: installed, source: "path" };
+  const checkout = checkoutCandidates.find(candidate => existsSync(candidate));
+  return checkout ? { path: checkout, source: "checkout" } : undefined;
+};
+
+/** Resolve the REA checkout root directory from a `scripts/rea.mjs` (or fallback) launcher path. */
+export const reaCheckoutRoot = (launcherPath: string, platform = process.platform): string => {
+  const path = hostPath(platform);
+  if (/^rea\.mjs$/i.test(path.basename(launcherPath)) && /^scripts$/i.test(path.basename(path.dirname(launcherPath)))) {
+    return path.dirname(path.dirname(launcherPath));
+  }
+  return path.dirname(launcherPath);
 };

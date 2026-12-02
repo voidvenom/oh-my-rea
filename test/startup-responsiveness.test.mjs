@@ -110,13 +110,44 @@ test("REA detection searches PATH instead of running rea, and updateNotice never
     const sibling = join(siblingScripts, "rea.mjs");
     await mkdir(siblingScripts, { recursive: true });
     await writeFile(sibling, 'console.log("rea 6.8.0");\n');
+    // PATH install takes precedence over a sibling checkout.
+    assert.deepEqual(resolveReaLauncher(env), { source: "path", path: fake });
+
+    const noPathEnv = { ...env, PATH: join(dir, "empty") };
     // Node resolves the fixture module's path before setting import.meta.url (e.g. macOS /var).
-    assert.deepEqual(resolveReaLauncher(env), { source: "checkout", path: join(await realpath(dir), "rea", "scripts", "rea.mjs") });
-    assert.deepEqual(detectRea(env), { state: "ok", source: "checkout", version: null });
-    assert.equal(await updateNotice(env), null, "the cached PATH version does not describe the checkout");
+    assert.deepEqual(resolveReaLauncher(noPathEnv), { source: "checkout", path: join(await realpath(dir), "rea", "scripts", "rea.mjs") });
+    assert.deepEqual(detectRea(noPathEnv), { state: "ok", source: "checkout", version: null });
+    assert.equal(await updateNotice(noPathEnv), null, "the cached PATH version does not describe the checkout");
+    // Background probe records the checkout version for fallback checkouts.
+    const checkoutDeadline = Date.now() + 5_000;
+    let checkoutNotice = null;
+    while (Date.now() < checkoutDeadline) {
+      checkoutNotice = await updateNotice(noPathEnv);
+      if (checkoutNotice) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.match(checkoutNotice ?? "", /rea 6\.8\.0 → 7\.0\.0 \(checkout, major\)/);
+    assert.match(checkoutNotice ?? "", /cd .*rea && git pull && npm ci && npm run build/);
+    assert.match(checkoutNotice ?? "", /https:\/\/github\.com\/morluto\/rea\/releases\/tag\/rea-agents-7\.0\.0/);
+
+    // Explicit env override pointing at an older checkout warns about the shadowed PATH install.
+    const envShadow = { ...env, OMR_REA_COMMAND: sibling };
+    assert.deepEqual(resolveReaLauncher(envShadow), { source: "env", path: sibling });
+    const shadowDeadline = Date.now() + 5_000;
+    let shadowNotice = null;
+    while (Date.now() < shadowDeadline) {
+      shadowNotice = await updateNotice(envShadow);
+      if (shadowNotice?.includes("PATH 6.9.0")) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.match(shadowNotice ?? "", /rea 6\.8\.0 → 7\.0\.0 \(env; PATH 6\.9\.0, major\)/);
+
     const overridden = { ...env, OMR_REA_COMMAND: fake };
     assert.deepEqual(resolveReaLauncher(overridden), { source: "env", path: fake });
-    assert.equal(await updateNotice(overridden), null, "registry updates do not apply to the explicit override");
+    const envNotice = await updateNotice(overridden);
+    assert.match(envNotice ?? "", /rea 6\.9\.0 → 7\.0\.0 \(env, major\)/);
+    assert.doesNotMatch(envNotice ?? "", /PATH 6\.9\.0/, "same binary as PATH must not be reported as shadowed");
+    assert.match(envNotice ?? "", /https:\/\/github\.com\/morluto\/rea\/releases\/tag\/rea-agents-7\.0\.0/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

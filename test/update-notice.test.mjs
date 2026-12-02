@@ -147,7 +147,8 @@ test("the TUI update box is updated in place, leads the splash notices and follo
   assert.equal(screen.split("Update Available").length - 1, 1, "one box, replaced in place");
   assert.ok(!screen.includes("0.7.1"));
   assert.match(screen, /New version 0\.7\.2 of omr is available \(installed 0\.7\.0\)\./);
-  assert.match(screen, /New version 7\.0\.0 of rea is available \(installed 6\.9\.0\)\./);
+  assert.match(screen.replace(/[│\s]+/g, " "), /New version 7\.0\.0 of rea is available \(installed 6\.9\.0\)\. \[major — may change tool behaviour\]/);
+  assert.match(screen, /Notes: https:\/\/github\.com\/morluto\/rea\/releases\/tag\/rea-agents-7\.0\.0/);
   assert.match(screen, /Run: omr update · \/changelog/);
   assert.ok(screen.indexOf("Update Available") < screen.indexOf("What's new"), "the box comes first on the splash");
   assert.ok(screen.includes("██████"), "the splash stays visible");
@@ -156,6 +157,8 @@ test("the TUI update box is updated in place, leads the splash notices and follo
   screen = ui.renderFrame(120, 40).lines.map(stripAnsi).join("\n");
   assert.match(screen, /Güncelleme Mevcut/);
   assert.match(screen, /omr için yeni sürüm 0\.7\.2 mevcut \(kurulu: 0\.7\.0\)\./);
+  assert.match(screen.replace(/[│\s]+/g, " "), /rea için yeni sürüm 7\.0\.0 mevcut \(kurulu: 6\.9\.0\)\. \[major — araç davranışını değiştirebilir\]/);
+  assert.match(screen, /Notlar: https:\/\/github\.com\/morluto\/rea\/releases\/tag\/rea-agents-7\.0\.0/);
   assert.match(screen, /Çalıştırın: omr update/);
   ui.addUser("merhaba");
   ui.showUpdate({ packages: [{ name: "omr", installed: "0.7.0", latest: "0.8.0" }] });
@@ -163,4 +166,40 @@ test("the TUI update box is updated in place, leads the splash notices and follo
   screen = frame.map(stripAnsi).join("\n");
   assert.equal(screen.split("Güncelleme Mevcut").length - 1, 1);
   assert.match(screen, /0\.8\.0/);
+
+  // REA-only PATH update omits /changelog and shows release URL; checkout shows shadow + git command.
+  await i18n.switchTo("en");
+  ui.showUpdate({
+    packages: [{
+      name: "rea",
+      installed: "6.8.0",
+      latest: "7.0.0",
+      major: true,
+      releaseUrl: "https://github.com/morluto/rea/releases/tag/rea-agents-7.0.0",
+      source: "path",
+    }],
+  });
+  frame = ui.renderFrame(120, 40).lines;
+  screen = frame.map(stripAnsi).join("\n");
+  assert.match(screen, /Run: omr update/);
+  assert.doesNotMatch(screen, /\/changelog/);
+  assert.ok(frame.every((line) => visibleWidth(line) <= 120));
+
+  ui.showUpdate({
+    packages: [{
+      name: "rea",
+      installed: "6.8.0",
+      latest: "7.0.0",
+      major: true,
+      releaseUrl: "https://github.com/morluto/rea/releases/tag/rea-agents-7.0.0",
+      source: "checkout",
+      location: "/tmp/workspace/rea",
+      shadowedPathVersion: "7.0.0",
+    }],
+  });
+  frame = ui.renderFrame(100, 40).lines;
+  screen = frame.map(stripAnsi).join("\n");
+  assert.match(screen, /Using REA checkout 6\.8\.0 \(\/tmp\/workspace\/rea\); PATH rea 7\.0\.0 is installed\./);
+  assert.match(screen, /cd \/tmp\/workspace\/rea && git pull && npm ci && npm run build/);
+  assert.ok(frame.every((line) => visibleWidth(line) <= 100));
 });

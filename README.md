@@ -115,7 +115,7 @@ omr update      # update omr and REA to the latest npm release
 omr setup       # re-check the environment
 ```
 
-Every interactive launch checks npm for newer omr and REA releases in the background, after the UI is already on screen. When a newer version exists, an **Update Available** box with the version and the `omr update` command appears in the same session, as soon as the registry answers. A result from an earlier check shows immediately and is updated in place. The check has a 3-second timeout and fails silently offline. To avoid hammering the registry, a launch within 60 seconds of the previous check reuses that result instead of asking again. The registry follows `npm_config_registry` if you use a mirror. Set `OMR_NO_UPDATE_CHECK=1` to disable update checks and notices. CI never checks.
+Every interactive launch checks npm for newer omr and REA releases in the background, after the UI is already on screen. When a newer version exists, an **Update Available** box with the version, REA release-notes link (for REA updates), and the `omr update` (or `cd <dir> && git pull ...` for local checkouts) command appears in the same session, as soon as the registry answers, and warns if an override or fallback checkout shadows a newer PATH `rea`. A result from an earlier check shows immediately and is updated in place. The check has a 3-second timeout and fails silently offline. To avoid hammering the registry, a launch within 60 seconds of the previous check reuses that result instead of asking again. The registry follows `npm_config_registry` if you use a mirror. Set `OMR_NO_UPDATE_CHECK=1` to disable update checks and notices. CI never checks.
 
 ## Changelog
 
@@ -148,7 +148,7 @@ node bin/omr.js --help
 
 `npm test` runs the unit and integration fixtures with a temporary home and a fixed English locale. Language tests supply their own locale or language override. Live provider and tool checks are separate scripts under `test/live-*.mjs`.
 
-When omr runs next to a REA checkout, it uses that checkout. Override with `OMR_REA_COMMAND`.
+omr resolves REA from `OMR_REA_COMMAND`, then `PATH`, and falls back to a sibling REA checkout when no `PATH` install is found.
 
 ## Responsible use
 
