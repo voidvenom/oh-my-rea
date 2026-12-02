@@ -57,3 +57,36 @@ test("startup notices leave the splash visible, and the support row stays above 
     assert.ok(transcript[composer - 1].includes("buymeacoffee.com/omrdev"));
   }
 });
+
+test("hero REA connecting status stays visible even with a 3-line drawer, wrapped checkout update box, and release notes", async () => {
+  const i18n = new I18n();
+  await i18n.switchTo("en");
+  const ui = new TerminalUi({ i18n, theme, commands: [], onSubmit() {}, onInterrupt() {}, onExit() {} });
+  ui.showUpdate({
+    packages: [{
+      name: "omr",
+      installed: "0.9.1",
+      latest: "99.0.0",
+      major: true,
+      checkout: true,
+      location: "/Users/runner/work/oh-my-rea/oh-my-rea",
+    }],
+  });
+  ui.addSystem([
+    "What's new in 0.9.1",
+    "- `/status` and `/doctor` show the connected REA version and source.",
+    "- REA update notices flag major upgrades and link to REA release notes.",
+    "- REA launcher resolution prefers `PATH` installs over sibling checkouts.",
+    "See /changelog or `omr changelog 0.9.1`.",
+  ].join("\n"), true);
+  ui.showOutput(
+    "/lang",
+    "Language: en (English)\nSaved to\n/var/folders/20/jp1_0n3n7kndh6rnbqb5344m0000gn/T/omr-unit-123/omr-model.json",
+  );
+  const frame = ui.renderFrame(120, 39);
+  const screen = frame.lines.map(stripAnsi).join("\n");
+  assert.match(screen, /rea connecting…/);
+  assert.match(screen, /Update Available/);
+  assert.match(screen, /What's new in 0\.9\.1/);
+  assert.ok(frame.lines.every((line) => visibleWidth(line) <= 120));
+});

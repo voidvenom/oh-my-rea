@@ -8,16 +8,16 @@ This project uses the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) f
 
 ### Added
 
-- `/status` and `/doctor` now display the connected REA version and launcher source. REA's `serverInfo.version` is read from the MCP handshake and included in `--json` status output.
-- REA update notices flag major upgrades and link directly to REA's GitHub release notes. When an explicit override or fallback checkout is behind npm or a `PATH` install, the notice calls it out explicitly.
+- `/status` and `/doctor` show the connected REA version and source. REA's `serverInfo.version` is read from the MCP handshake and included in `--json` status output.
+- REA update notices flag major upgrades and link to REA release notes. When an explicit override or fallback checkout is behind npm or a `PATH` install, the notice calls it out explicitly.
 
 ### Changed
 
-- REA launcher resolution now prefers `PATH` installs over sibling checkouts. Order is `OMR_REA_COMMAND`, then `PATH`, then a sibling checkout fallback.
+- REA launcher resolution prefers `PATH` installs over sibling checkouts. Order is `OMR_REA_COMMAND`, then `PATH`, then a sibling checkout fallback.
 
 ### Fixed
 
-- `omr update` skips global npm installs when `omr` or `rea` runs from a local checkout. Instead of overwriting a checkout or claiming everything is up to date, it prints the `cd <dir> && git pull ...` update command.
+- `omr update` skips global npm installs for local checkouts. Instead of overwriting a checkout or claiming everything is up to date, it prints the `cd <dir> && git pull ...` update command.
 
 ## [0.9.0] - 2026-11-24
 

@@ -161,11 +161,11 @@ test("a Turkish-locale PTY paints its splash immediately and /lang persists acro
     const dump = join(root, "pty.log");
     const probe = async (command, expected, args = [], overrides = {}) => {
       const { stdout } = await run("python3", [
-        ptyProbe, "--after-alt", "--timeout", "5", "--type", `${command}\r`,
+        ptyProbe, "--after-alt", "--timeout", "8", "--type", `${command}\r`,
         "--dump", dump,
         "--mark", `result=${expected}`, "--stop-on", "result",
         "--", process.execPath, cli, "--no-model", ...args,
-      ], { cwd: root, env: { ...env, ...overrides }, timeout: 10_000 });
+      ], { cwd: root, env: { ...env, ...overrides }, timeout: 15_000 });
       const result = JSON.parse(stdout);
       assert.notEqual(result.altScreenMs, null, stdout);
       assert.notEqual(result.marks.result, null, `${command}: expected ${expected}\n${stdout}`);

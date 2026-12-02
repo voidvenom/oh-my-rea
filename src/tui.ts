@@ -4663,7 +4663,8 @@ export class TerminalUi {
       // The update box gets its own room on top of the notice budget, so it never clips release notes.
       const update = this.timeline.find((entry) => entry.kind === "update");
       const updateRows = update ? this.renderSingleEntry(update, width).length + 1 : 0;
-      const noticeBudget = Math.min(Math.floor(height / 3) + updateRows, Math.max(0, height - 8));
+      const minHeroRows = height >= 14 ? 11 : 8;
+      const noticeBudget = Math.min(Math.floor(height / 3) + updateRows, Math.max(0, height - minHeroRows));
       const notices = this.renderTimelineLines(width).slice(0, noticeBudget);
       const hero = renderHeroLines({
         i18n: this.i18n,

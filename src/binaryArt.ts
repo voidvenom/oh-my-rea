@@ -477,7 +477,8 @@ export const renderHeroLines = (ctx: HeroRenderContext): string[] => {
   if (lines.length < height) lines.push(centerAnsi(subtitle, width));
 
   // 3. Live Hex + Binary Disassembler Waterfall Strip
-  if (height - lines.length >= 5 && height >= 15 && width >= 44) {
+  // Reserve 2 rows for the essential target/REA/model status pill row below before drawing the decorative strip.
+  if (height - lines.length >= 7 && height >= 16 && width >= 44) {
     lines.push("");
     const stripWidth = Math.min(width - 2, 74);
     const stream = ctx.i18n.upper(t("hero.stream"));
