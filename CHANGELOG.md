@@ -8,7 +8,7 @@ This project uses the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) f
 
 ### Fixed
 
-- Long turns no longer stop silently when a model writes its tool call as text instead of a function call. omr now runs DeepSeek DSML (`<｜DSML｜invoke …>`), legacy DeepSeek and `<tool_call>` calls found at the end of the answer, or in the reasoning when the answer is empty, as long as they name a known tool. An empty response (no answer and no tool call) now gets an automatic nudge to continue, and after 3 empty responses in a row the turn says why it stopped.
+- Long turns no longer stop silently when a model writes its tool call as text instead of a function call. Now omr runs DeepSeek DSML (`<｜DSML｜invoke …>`), legacy DeepSeek and `<tool_call>` calls found at the end of the answer, or in the reasoning when the answer is empty, as long as they name a known tool. An empty response (no answer and no tool call) now gets an automatic nudge to continue, and after 3 empty responses in a row the turn says why it stopped.
 
 ## [0.10.0] - 2026-12-04
 

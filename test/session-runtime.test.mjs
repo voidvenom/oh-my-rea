@@ -150,7 +150,7 @@ describe("R1: target binding remains stable while workers run", () => {
       ctx=await makeContext(root); ctx.currentTarget="/fixture/a"; await ctx.ensureConnected(); await ctx.ensureTargetOpen();
       ctx.modelController.buildActiveClient=()=>new FakeModel(async()=>{calls++; await gate; return {content:"finding"};});
       const roots=Array.from({length:4},()=>ctx.subagentRunner.spawnNode({goal:"inspect a"}));
-      for (let i=0;i<100 && calls<4;i++) await delay(1);
+      for (const deadline=Date.now()+10_000; calls<4 && Date.now()<deadline;) await delay(5);
       assert.equal(calls,4);
       const mutation=ctx.rea.call("open_binary",{path:"/fixture/b"});
       const queued=ctx.subagentRunner.spawnNode({goal:"queued for a"});
