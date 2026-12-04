@@ -3,7 +3,15 @@ import { join } from "node:path";
 import { Agent, type QueuedSteerItem } from "../agent.js";
 import { describeIncompleteTurn } from "../outcome.js";
 import type { LaunchOptions } from "../args.js";
-import { abortable } from "../concurrency.js";
+import { abortable, ConcurrencyLimiter } from "../concurrency.js";
+import {
+  askUserResponseToElicitResult,
+  elicitRequestToAskUser,
+  promptPlainAskUser,
+  type AskUserHandler,
+  type AskUserRequest,
+  type AskUserResponse,
+} from "../askUser.js";
 import {
   STAGED_BANG_MAX_BLOCKS,
   formatBangDisplay,
@@ -11,8 +19,12 @@ import {
   parseBangLine,
   runBangCommand,
   toStagedBangEntry,
+  type BangRunOutcome,
   type StagedBangEntry,
 } from "../bang.js";
+import type { ExecutionMode } from "../policy.js";
+import { parseSandboxBackendPreference, runInSandbox } from "../sandbox.js";
+import { computeTargetSha256 } from "../target.js";
 import { inspectTargetMagic, type TargetMagic } from "../binaryArt.js";
 import {
   ReaBroker,
@@ -105,6 +117,7 @@ export interface OmrRuntimeDeps {
   readonly writeStderr?: ((text: string) => void) | undefined;
   readonly persistSessionHistory?: typeof saveSessionHistory | undefined;
   readonly onExecutionStore?: ((store: import("../execution.js").ExecutionStore) => void) | undefined;
+  readonly askUser?: AskUserHandler | undefined;
 }
 
 export class OmrContext {
@@ -169,6 +182,11 @@ export class OmrContext {
   private readonly persistHistoryFn: typeof saveSessionHistory;
   private operationSignal: AbortSignal | undefined;
   private readonly onExecutionStore: OmrRuntimeDeps["onExecutionStore"];
+  private readonly customAskUser: AskUserHandler | undefined;
+  private readonly askLimiter = new ConcurrencyLimiter(1);
+  private plainLineReader:
+    | ((prompt: string, signal?: AbortSignal) => Promise<string | null>)
+    | null = null;
 
   constructor(params: {
     readonly opts: LaunchOptions;
@@ -180,6 +198,7 @@ export class OmrContext {
     readonly session: SessionInfo;
     readonly currentTarget: string | null;
     readonly currentMagic: TargetMagic | null;
+    readonly targetSha256?: string | null | undefined;
     readonly deps?: OmrRuntimeDeps | undefined;
   }) {
     this.opts = params.opts;
@@ -189,6 +208,7 @@ export class OmrContext {
     this.sessionsRootDir = params.sessionsRootDir;
     this.output = params.output;
     this.onExecutionStore = params.deps?.onExecutionStore;
+    this.customAskUser = params.deps?.askUser;
     this.currentMagic = params.currentMagic;
     this.connectReaFn =
       params.deps?.connectRea ??
@@ -213,7 +233,23 @@ export class OmrContext {
       },
       params.deps?.createModelClient,
     );
-    this.runtime = new SessionRuntime(params.session, this.env, (runtime) => this.createSubagentRunner(runtime), params.currentTarget, this.cwd);
+    const sandboxPref =
+      this.opts.sandboxBackend !== "auto"
+        ? this.opts.sandboxBackend
+        : (parseSandboxBackendPreference(this.env["OMR_SANDBOX_BACKEND"]) ?? "auto");
+    this.runtime = new SessionRuntime(
+      params.session,
+      this.env,
+      (runtime) => this.createSubagentRunner(runtime),
+      params.currentTarget,
+      this.cwd,
+      {
+        mode: this.opts.mode,
+        sandboxBackend: sandboxPref,
+        targetSha256: params.targetSha256 ?? null,
+        askUser: (req, sig) => this.askUser(req, sig),
+      },
+    );
     this.configureInvestigation(this.runtime);
     this.onExecutionStore?.(this.runtime.events);
 
@@ -251,6 +287,7 @@ export class OmrContext {
       getTarget: () => runtime.target,
       getTargetFormat: () => this.runtime === runtime ? this.currentMagic?.label ?? null : null,
       getSessionDir: () => runtime.session.dir,
+      getMode: () => runtime.policy.mode,
       getBinding: () => runtime.binding,
       progressEpoch: () => runtime.progress.epoch,
       beforeStep: signal => runtime.investigation.refresh({signal}).then(()=>{}),
@@ -405,20 +442,87 @@ export class OmrContext {
       return true;
     }
 
+    const policy = this.runtime.policy;
+    if (policy.mode === "sandbox" && !policy.sandboxProbe) {
+      await policy.refreshSandboxProbe(this.env);
+    }
+    const shellDecision = policy.checkShell();
+    if (!shellDecision.allowed) {
+      const reason =
+        shellDecision.reason ??
+        "Shell execution is blocked by the active execution mode.";
+      this.recordPolicyDenied({
+        tool: "shell",
+        mode: shellDecision.mode,
+        code: shellDecision.code ?? "policy_denied",
+        reason,
+      });
+      this.output.fail(reason);
+      return true;
+    }
+
     this.output.ui?.addUser(rawLine);
     this.output.ui?.setBusy((t) => t("runtime.shellRunning", { command: bang.command }));
     const abort = new AbortController();
     this.activeAbort = abort;
     try {
-      const outcome = await this.runtime.events.invoke({backend: "shell", tool: "bang", args: {command: bang.command, cwd: this.cwd}, readOnly: false, binding: this.runtime.binding}, () => runBangCommand(bang.command, {
-        cwd: this.cwd,
-        env: this.env,
-        signal: abort.signal,
-      }), abort.signal);
+      let outcome: BangRunOutcome;
+      let sandboxBackendUsed: string | null = null;
+      if (policy.mode === "sandbox") {
+        const sbox = await this.runtime.events.invoke(
+          {
+            backend: "sandbox",
+            tool: "bang",
+            args: { command: bang.command, backend: policy.sandboxPreference },
+            readOnly: false,
+            binding: this.runtime.binding,
+          },
+          () =>
+            runInSandbox({
+              sessionDir: this.session.dir,
+              command: bang.command,
+              targetPath: this.currentTarget,
+              backend: policy.sandboxPreference,
+              env: this.env,
+              signal: abort.signal,
+            }),
+          abort.signal,
+        );
+        if ("error" in sbox) {
+          this.recordPolicyDenied({
+            tool: "shell",
+            mode: "sandbox",
+            code: "sandbox_unavailable",
+            reason: sbox.error,
+          });
+          this.output.fail(sbox.error);
+          return true;
+        }
+        sandboxBackendUsed = sbox.backend;
+        outcome = {
+          command: bang.command,
+          exitCode: sbox.exitCode,
+          signal: sbox.signal as NodeJS.Signals | null,
+          timedOut: sbox.timedOut,
+          truncated: sbox.droppedBytes > 0,
+          stdout: sbox.stdout,
+          stderr: sbox.stderr,
+          durationMs: sbox.durationMs,
+        };
+      } else {
+        outcome = await this.runtime.events.invoke({backend: "shell", tool: "bang", args: {command: bang.command, cwd: this.cwd}, readOnly: false, binding: this.runtime.binding}, () => runBangCommand(bang.command, {
+          cwd: this.cwd,
+          env: this.env,
+          signal: abort.signal,
+        }), abort.signal);
+      }
       if (bang.attachToContext) {
         this.stageBangEntry(toStagedBangEntry(outcome));
       }
-      const display = formatBangDisplay(outcome, bang.attachToContext);
+      const rawDisplay = formatBangDisplay(outcome, bang.attachToContext);
+      const display = sandboxBackendUsed
+        ? `[sandbox:${sandboxBackendUsed} · net=none]\n${rawDisplay}`
+        : rawDisplay;
       this.output.recordOutcome({
         status: abort.signal.aborted ? "cancelled" : outcome.exitCode === 0 && !outcome.timedOut ? "completed" : "failed",
         finishReason: outcome.timedOut ? "timeout" : String(outcome.exitCode),
@@ -430,6 +534,7 @@ export class OmrContext {
           exit_code: outcome.exitCode,
           timed_out: outcome.timedOut,
           attached_to_context: bang.attachToContext,
+          ...(sandboxBackendUsed ? { sandbox: true, sandbox_backend: sandboxBackendUsed } : {}),
           duration_ms: outcome.durationMs,
           stdout: outcome.stdout,
           stderr: outcome.stderr,
@@ -474,15 +579,178 @@ export class OmrContext {
     };
   }
 
+  recordPolicyDenied(detail: {
+    readonly tool: string;
+    readonly mode: ExecutionMode;
+    readonly code: string;
+    readonly reason: string;
+  }): void {
+    void this.runtime.events.append("policy.denied", detail).catch(() => {});
+    this.output.emit("policy.denied", detail);
+  }
+
+  setPlainLineReader(
+    reader:
+      | ((prompt: string, signal?: AbortSignal) => Promise<string | null>)
+      | null,
+  ): void {
+    this.plainLineReader = reader;
+  }
+
+  async askUser(
+    request: AskUserRequest,
+    signal?: AbortSignal,
+  ): Promise<AskUserResponse> {
+    const merged =
+      signal && this.operationSignal
+        ? AbortSignal.any([signal, this.operationSignal])
+        : (signal ?? this.operationSignal);
+    if (merged?.aborted) {
+      return {
+        status: "cancelled",
+        reason: "aborted",
+        answers: [],
+        durationMs: 0,
+      };
+    }
+    try {
+      return await this.askLimiter.run(async () => {
+        const source = request.source ?? "agent";
+        void this.runtime.events
+          .append("ask_user.prompted", {
+            source,
+            title: request.title ?? null,
+            questions: request.questions.map((q) => ({
+              id: q.id,
+              question: q.question,
+              kind: q.kind,
+              multi_select: q.multiSelect,
+              options: q.options.length,
+            })),
+          })
+          .catch(() => {});
+        this.output.emit("ask_user.prompted", {
+          source,
+          title: request.title ?? null,
+          questions: request.questions.map((q) => ({
+            id: q.id,
+            header: q.header ?? null,
+            question: q.question,
+            kind: q.kind,
+            multi_select: q.multiSelect,
+            options: q.options.map((o) => ({
+              id: o.id,
+              label: o.label,
+              recommended: o.recommended === true,
+            })),
+          })),
+        });
+
+        let response: AskUserResponse;
+        if (this.customAskUser) {
+          response = await this.customAskUser(request, merged);
+        } else if (this.output.ui) {
+          response = await this.output.ui.askUser(request, merged);
+        } else if (this.plainLineReader) {
+          const reader = this.plainLineReader;
+          response = await promptPlainAskUser(request, {
+            readLine: reader,
+            write: (text) => process.stdout.write(text),
+            i18n: this.output.i18n,
+            signal: merged,
+          });
+        } else {
+          response = {
+            status: "unavailable",
+            reason:
+              "Non-interactive session (no TUI or TTY available to prompt operator).",
+            answers: [],
+            durationMs: 0,
+          };
+        }
+
+        void this.runtime.events
+          .append("ask_user.responded", {
+            source,
+            status: response.status,
+            reason: response.reason ?? null,
+            answer_count: response.answers.length,
+            duration_ms: response.durationMs,
+          })
+          .catch(() => {});
+        this.output.emit("ask_user.responded", {
+          source,
+          status: response.status,
+          answer_count: response.answers.length,
+          duration_ms: response.durationMs,
+        });
+
+        if (this.output.ui) {
+          if (response.status === "answered") {
+            const summary =
+              response.answers
+                .map((a) =>
+                  a.selectedLabels.length > 0
+                    ? a.selectedLabels.join(", ")
+                    : Array.isArray(a.value)
+                      ? a.value.join(", ")
+                      : String(a.value),
+                )
+                .filter(Boolean)
+                .join(" · ") || "ok";
+            this.output.ui.addSystem((t) =>
+              t("ask.answeredSummary", { summary }),
+            );
+          } else if (response.status === "cancelled") {
+            this.output.ui.addSystem((t) => t("ask.cancelledNotice"));
+          }
+        }
+
+        return response;
+      }, merged);
+    } catch {
+      return {
+        status: "cancelled",
+        reason: merged?.aborted ? "aborted" : "cancelled",
+        answers: [],
+        durationMs: 0,
+      };
+    }
+  }
+
+  async initializePolicy(): Promise<void> {
+    await this.runtime.plan.initialize();
+    if (this.runtime.policy.mode === "sandbox") {
+      await this.runtime.policy.refreshSandboxProbe(this.env);
+    }
+    if (this.currentTarget && !this.runtime.targetSha256) {
+      this.runtime.targetSha256 = await computeTargetSha256(this.currentTarget);
+    }
+  }
+
   buildDynamicSystemPrompt(): string {
+    const planSnap = this.runtime.plan.approvalStatus(
+      this.currentTarget,
+      this.runtime.targetSha256,
+    );
     return systemPrompt({
       answerLanguage: this.output.i18n.answerLanguage,
       target: this.currentTarget,
+      targetSha256: this.runtime.targetSha256,
       targetOpened: this.targetOpened,
       targetFormat: this.currentMagic?.label ?? null,
       boundProvider: this.boundProvider,
       evidenceCount: this.retainedEvidenceCount,
       unknownCount: this.retainedUnknownCount,
+      mode: this.runtime.policy.mode,
+      policy: this.runtime.policy.summary(),
+      planStatus: planSnap.plan
+        ? {
+            status: planSnap.status,
+            digest: planSnap.plan.plan_sha256,
+            goal: planSnap.plan.goal,
+          }
+        : null,
       sessionDir: this.session.dir,
       journalPath: this.session.journalPath,
       directTools: this.broker?.directNames(this.currentToolContext()) ?? [],
@@ -525,12 +793,17 @@ export class OmrContext {
 
   async syncMagic(targetPath: string | null): Promise<void> {
     const runtime = this.runtime;
-    const magic = await inspectTargetMagic(targetPath);
+    const [magic, sha256] = await Promise.all([
+      inspectTargetMagic(targetPath),
+      computeTargetSha256(targetPath),
+    ]);
     if (this.runtime !== runtime || this.currentTarget !== targetPath) return;
     this.currentMagic = magic;
+    runtime.targetSha256 = sha256;
     this.output.ui?.setStatus({
       target: targetPath,
       magic: this.currentMagic,
+      targetSha256: sha256,
     });
   }
 
@@ -542,6 +815,11 @@ export class OmrContext {
         this.session,
         targetOverride,
         this.modelController.modelInfo?.config.model ?? null,
+        {
+          mode: this.runtime.policy.mode,
+          sandboxBackend: this.runtime.policy.sandboxPreference,
+          targetSha256: this.runtime.targetSha256,
+        },
       );
     } catch (error) {
       this.output.warnPersistenceOnce("meta", error);
@@ -589,6 +867,7 @@ export class OmrContext {
     await previous.captureEvidence().catch((error: unknown) => this.output.warnPersistenceOnce("evidence-export", error));
     await previous.events.flush();
     await previous.task.flush();
+    await previous.plan.flush();
     await previous.forge.flush();
     if (!origin || origin.source.dir === previous.session.dir) {
       await copyFile(join(previous.session.dir, "evidence-bundle.json"), join(nextSession.dir, "evidence-bundle.json")).catch((error: unknown) => {
@@ -603,11 +882,33 @@ export class OmrContext {
       await copyFile(previous.task.path, join(nextSession.dir, "task-state.json")).catch((error: unknown) => {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       });
+      await copyFile(previous.plan.jsonPath, join(nextSession.dir, "plan.json")).catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      });
+      await copyFile(previous.plan.mdPath, join(nextSession.dir, "plan.md")).catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      });
     }
+    const inheritedMode = previous.policy.mode;
+    const inheritedSandboxPref = previous.policy.sandboxPreference;
     await previous.close();
-    this.runtime = new SessionRuntime(nextSession, this.env, (runtime) => this.createSubagentRunner(runtime), nextSession.target, this.cwd);
+    this.runtime = new SessionRuntime(
+      nextSession,
+      this.env,
+      (runtime) => this.createSubagentRunner(runtime),
+      nextSession.target,
+      this.cwd,
+      {
+        mode: inheritedMode,
+        sandboxBackend: inheritedSandboxPref,
+        targetSha256:
+          previous.target === nextSession.target ? previous.targetSha256 : null,
+        askUser: (req, sig) => this.askUser(req, sig),
+      },
+    );
     this.configureInvestigation(this.runtime);
     this.onExecutionStore?.(this.runtime.events);
+    await this.initializePolicy();
     await this.runtime.setOrigin(origin?.source ?? previous.session, origin?.kind ?? "fork");
     this.readyPromise = null;
     this.openingPromise = null;
@@ -622,7 +923,14 @@ export class OmrContext {
     this.stagedBangEntries.length = 0;
     this.stagedImages.length = 0;
     await this.syncMagic(this.currentTarget);
-    this.output.emit("session.switched", {session_id: nextSession.id, runtime_id: this.runtime.id, origin: this.runtime.evidenceOrigin});
+    this.output.emit("session.switched", {
+      session_id: nextSession.id,
+      runtime_id: this.runtime.id,
+      target_sha256: this.runtime.targetSha256,
+      mode: this.runtime.policy.mode,
+      policy: this.runtime.policy.summary(),
+      origin: this.runtime.evidenceOrigin,
+    });
   }
 
   async selectTarget(target: string | null, signal?: AbortSignal): Promise<void> {
@@ -651,6 +959,8 @@ export class OmrContext {
     const tab = browser.tabs.find(tab => tab.id === browser.activeTabId && tab.status !== "closed");
     const browserScope = tab ? {kind:"browser" as const,value:tab.url??tab.id,operation:"camofox_observation",observedAt:tab.capture?.observedAt??tab.lastScreenshot?.observedAt??"",historical:tab.status==="historical"} : browser.local?.status==="owned" ? {kind:"browser" as const,value:browser.local.url,operation:"local_browser",observedAt:"",historical:false} : null;
 
+    const planSnap = runtime.plan.approvalStatus(this.currentTarget, runtime.targetSha256);
+
     this.output.ui?.setStatus({
       model: this.modelId,
       modelProvider: this.modelController.modelInfo?.config.providerId ?? null,
@@ -662,8 +972,14 @@ export class OmrContext {
           : null),
       context: this.contextStatus(),
       target: this.currentTarget,
+      targetSha256: runtime.targetSha256,
       magic: this.currentMagic,
       provider: this.boundProvider,
+      mode: runtime.policy.mode,
+      policy: runtime.policy.summary(),
+      planStatus: planSnap.plan
+        ? { status: planSnap.status, digest: planSnap.plan.plan_sha256 }
+        : null,
       reaConnected: Boolean(this.rea),
       reaTools: this.rea?.tools().length ?? 0,
       evidence: investigation.ledger.evidence,
@@ -877,8 +1193,12 @@ export class OmrContext {
     this.readyPromise = (async () => {
       await runtime.usage.initialize();
       await runtime.task.initialize();
+      await runtime.plan.initialize();
       await runtime.investigation.initialize();
       await runtime.browser.context.initialize();
+      if (runtime.policy.mode === "sandbox" && !runtime.policy.sandboxProbe) {
+        await runtime.policy.refreshSandboxProbe(this.env);
+      }
       this.booting = true;
       this.output.ui?.setBusy((t) => t("runtime.startingRea"));
       if (!this.output.ui && !this.opts.json) {
@@ -905,6 +1225,12 @@ export class OmrContext {
               this.output.i18n.t("runtime.reaReconnect", { detail }),
             );
           },
+          onElicit: async (params, sig) => {
+            const mapped = elicitRequestToAskUser(params, this.output.i18n);
+            if (!mapped) return { action: "decline" };
+            const response = await this.askUser(mapped.request, sig);
+            return askUserResponseToElicitResult(response, mapped.fieldMeta);
+          },
         },
       );
       this.rea = runtime.attachRea(connection);
@@ -919,12 +1245,19 @@ export class OmrContext {
           .catch(() => {});
       }
       await runtime.forge.initialize();
+      if (runtime.policy.mode !== "normal" && this.rea.find("binary_session")) {
+        const capSnap = await this.rea.call("binary_session", { detail: "complete" }).catch(() => null);
+        if (capSnap && !capSnap.isError) runtime.policy.ingestToolAvailability(capSnap.payload);
+      }
       await this.runtime.restoreEvidence();
       for (const id of this.runtime.importedEvidenceIds) this.evidenceSeen.add(id);
       this.broker = new ReaBroker(this.rea, {
         localTools: () => runtime.localTools(),
         execution: runtime.events,
         binding: () => runtime.binding,
+        policy: runtime.policy,
+        sandboxSessionDir: () => runtime.session.dir,
+        onPolicyDenied: (detail) => this.recordPolicyDenied(detail),
         browser: this.browserManager,
         currentTarget: () => this.currentTarget,
         scriptsDir: () => runtime.session.scriptsDir,
@@ -948,10 +1281,10 @@ export class OmrContext {
             this.currentTarget = event.path;
             this.targetOpened = true;
             this.targetOpenFailedPath = null;
-            void this.syncMagic(this.currentTarget).then(() =>
-              this.syncBoundSessionSummary(),
-            );
-            void this.persistMeta(this.currentTarget);
+            void this.syncMagic(this.currentTarget).then(async () => {
+              await this.syncBoundSessionSummary();
+              await this.persistMeta(this.currentTarget);
+            });
           } else if (event.kind === "close") {
             this.targetOpened = false;
             this.boundProvider = null;
@@ -1047,6 +1380,7 @@ export class OmrContext {
   async reaCall(
     name: string,
     args: Record<string, unknown>,
+    options?: { readonly caller?: "operator" | "model" | undefined },
   ): Promise<{
     isError: boolean;
     text: string;
@@ -1061,6 +1395,27 @@ export class OmrContext {
         payload: null,
         durationMs: 0,
         problem: "REA is not connected yet",
+      };
+    }
+    const decision = this.runtime.policy.checkReaTool(
+      name,
+      this.rea.find(name)?.readOnly,
+      options?.caller ?? "operator",
+    );
+    if (!decision.allowed) {
+      const reason = decision.reason ?? `REA tool "${name}" is blocked by ${decision.mode} policy.`;
+      this.recordPolicyDenied({
+        tool: name,
+        mode: decision.mode,
+        code: decision.code ?? "policy_denied",
+        reason,
+      });
+      return {
+        isError: true,
+        text: reason,
+        payload: null,
+        durationMs: 0,
+        problem: reason,
       };
     }
     try {
@@ -1141,6 +1496,11 @@ export class OmrContext {
           () => this.currentTarget,
           this.journalTailer,
           () => this.runtime.investigation.read(),
+          () => ({
+            targetSha256: this.runtime.targetSha256,
+            mode: this.runtime.policy.mode,
+            policy: this.runtime.policy.summary(),
+          }),
         );
       }
       const url = await this.dashboard.start();

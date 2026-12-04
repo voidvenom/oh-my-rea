@@ -15,8 +15,13 @@ import type { ChatImageBlock, ChatMessage } from "./model.js";
 import { normalizeChatMessage, repairChatHistory } from "./history.js";
 import { LARGE_HISTORY_BYTES, readHistoryHeader, readHistoryTail, readLargeHistory } from "./historyFile.js";
 import { writeJsonAtomic } from "./durable.js";
+import { parseExecutionMode, type ExecutionMode } from "./policy.js";
 import { defaultSessionsPath, rebaseSessionArtifact } from "./platform.js";
 import { replaceFile } from "./platformFs.js";
+import {
+  parseSandboxBackendPreference,
+  type SandboxBackendPreference,
+} from "./sandbox.js";
 import { asArray, asRecord, asString } from "./values.js";
 import { VERSION } from "./version.js";
 
@@ -454,18 +459,66 @@ export const createSession = async (
   return info;
 };
 
+export interface OmrMetaExtras {
+  readonly forkedFrom?: string | null | undefined;
+  readonly mode?: ExecutionMode | undefined;
+  readonly sandboxBackend?: SandboxBackendPreference | undefined;
+  readonly targetSha256?: string | null | undefined;
+}
+
+export const readOmrMeta = async (
+  sessionDir: string,
+): Promise<{
+  readonly mode: ExecutionMode | null;
+  readonly sandboxBackend: SandboxBackendPreference | null;
+  readonly targetSha256: string | null;
+}> => {
+  try {
+    const raw = JSON.parse(await readFile(join(sessionDir, "omr.json"), "utf8"));
+    const rec = asRecord(raw);
+    const sha = asString(rec?.["target_sha256"]).trim();
+    return {
+      mode: parseExecutionMode(asString(rec?.["mode"])),
+      sandboxBackend: parseSandboxBackendPreference(
+        asString(rec?.["sandbox_backend"]),
+      ),
+      targetSha256: /^[0-9a-f]{64}$/i.test(sha) ? sha : null,
+    };
+  } catch {
+    return { mode: null, sandboxBackend: null, targetSha256: null };
+  }
+};
+
 export const writeOmrMeta = async (
   info: SessionInfo,
   target: string | null,
   model: string | null,
-  forkedFrom: string | null = null,
+  forkedOrExtras: string | null | OmrMetaExtras = null,
+  extra?: OmrMetaExtras,
 ): Promise<void> => {
+  const opts: OmrMetaExtras =
+    typeof forkedOrExtras === "string" || forkedOrExtras === null
+      ? { forkedFrom: forkedOrExtras, ...extra }
+      : { ...forkedOrExtras, ...extra };
+  const existing =
+    opts.mode === undefined || opts.sandboxBackend === undefined || opts.targetSha256 === undefined
+      ? await readOmrMeta(info.dir)
+      : null;
+  const mode = opts.mode ?? existing?.mode ?? "normal";
+  const sandboxBackend = opts.sandboxBackend ?? existing?.sandboxBackend ?? "auto";
+  const targetSha256 =
+    opts.targetSha256 !== undefined
+      ? opts.targetSha256
+      : (existing?.targetSha256 ?? null);
   await writeFile(
     info.omrMetaPath,
     `${JSON.stringify(
       {
         version: VERSION,
         target,
+        target_sha256: targetSha256,
+        mode,
+        sandbox_backend: sandboxBackend,
         model,
         updated_at: new Date().toISOString(),
         host: { kind: "in-process" },
@@ -473,7 +526,7 @@ export const writeOmrMeta = async (
         report: info.reportPath,
         scripts_dir: info.scriptsDir,
         history: info.historyPath,
-        ...(forkedFrom ? { forked_from: forkedFrom } : {}),
+        ...(opts.forkedFrom ? { forked_from: opts.forkedFrom } : {}),
       },
       null,
       2,
@@ -600,8 +653,15 @@ export const forkSession = async (
   messages: readonly ChatMessage[],
   target: string | null,
   model: string | null,
-  options: { label?: string | undefined; rootDir?: string | undefined } = {},
+  options: {
+    label?: string | undefined;
+    rootDir?: string | undefined;
+    mode?: ExecutionMode | undefined;
+    sandboxBackend?: SandboxBackendPreference | undefined;
+    targetSha256?: string | null | undefined;
+  } = {},
 ): Promise<SessionInfo> => {
+  const sourceMeta = await readOmrMeta(source.dir);
   const suffix = options.label?.trim()
     ? `fork-${options.label.trim()}`
     : "fork";
@@ -623,7 +683,7 @@ export const forkSession = async (
   }
 
   // Copy markdown report and operator directives if present
-  for (const fileName of ["report.md", "operator-directives.md", "evidence-bundle.json", "execution.jsonl", "usage.json", "task-state.json", "browser-state.json", "investigation-state.json"]) {
+  for (const fileName of ["report.md", "operator-directives.md", "evidence-bundle.json", "execution.jsonl", "usage.json", "task-state.json", "plan.json", "plan.md", "browser-state.json", "investigation-state.json"]) {
     const srcFile = join(source.dir, fileName);
     await copyFile(srcFile, join(forked.dir, fileName)).catch((error: unknown) => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
   }
@@ -666,7 +726,15 @@ export const forkSession = async (
   }
 
   await saveSessionHistory(forked, messages, target, model);
-  await writeOmrMeta(forked, target, model, source.id);
+  await writeOmrMeta(forked, target, model, {
+    forkedFrom: source.id,
+    mode: options.mode ?? sourceMeta.mode ?? "normal",
+    sandboxBackend: options.sandboxBackend ?? sourceMeta.sandboxBackend ?? "auto",
+    targetSha256:
+      options.targetSha256 !== undefined
+        ? options.targetSha256
+        : sourceMeta.targetSha256,
+  });
   return forked;
 };
 

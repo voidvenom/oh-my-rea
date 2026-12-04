@@ -37,6 +37,7 @@ import {
   listRecentSessions,
   loadSavedSession,
   previewSavedSession,
+  readOmrMeta,
   sessionInfoFromSummary,
   saveCodeBlockToDisk,
   saveSessionHistory,
@@ -80,6 +81,13 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
     if (inspect) { const result = await ctx.runtime.recipes.inspect(inspect[1]!); ctx.output.commandResult("recipe", result, JSON.stringify(result, null, 2)); return; }
     const run = /^run\s+(\S+)\s+([\s\S]+)$/.exec(rest);
     if (!run) { ctx.output.fail(ctx.output.i18n.t("common.usage", { command: "/recipe [list|run <recipe> <input-json>|inspect <run-id>]" })); return; }
+    const recipeDecision = ctx.runtime.policy.checkLocalTool("omr_recipe", { action: "run", recipe: run[1]! }, false);
+    if (!recipeDecision.allowed) {
+      const reason = recipeDecision.reason ?? "Recipe execution is denied by active mode.";
+      ctx.recordPolicyDenied({ tool: "omr_recipe", mode: recipeDecision.mode, code: recipeDecision.code ?? "policy_denied", reason });
+      ctx.output.fail(reason);
+      return;
+    }
     if (ctx.activeAbort) { ctx.output.fail(ctx.output.i18n.t("sessionResult.recipeBusy")); return; }
     await ctx.ensureConnected(); const abort = new AbortController(); ctx.activeAbort = abort;
     try {
@@ -96,6 +104,13 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
     if (!rest || rest === "get") {
       state = await ctx.runtime.task.read();
     } else {
+      const stateDecision = ctx.runtime.policy.checkLocalTool("omr_state", { action: "update" }, false);
+      if (!stateDecision.allowed) {
+        const reason = stateDecision.reason ?? "State update is denied by active mode.";
+        ctx.recordPolicyDenied({ tool: "omr_state", mode: stateDecision.mode, code: stateDecision.code ?? "policy_denied", reason });
+        ctx.output.fail(reason);
+        return;
+      }
       const update = /^update\s+(\d+)\s+([\s\S]+)$/.exec(rest);
       if (!update) { ctx.output.fail(ctx.output.i18n.t("common.usage", { command: "/state [get|update <revision> <patch-json>]" })); return; }
       state = await ctx.runtime.task.update(JSON.parse(update[2]!), Number(update[1]));
@@ -192,6 +207,19 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
       if (reaInfo) lines.push(row("REA", reaInfo));
     }
     if (ctx.currentMagic) lines.push(row(t("hud.format"), ctx.currentMagic.label));
+    if (ctx.runtime.targetSha256) lines.push(row(t("hud.sha256"), ctx.runtime.targetSha256));
+    const policySummary = ctx.runtime.policy.summary();
+    const modeDetail =
+      policySummary.mode === "plan"
+        ? "plan (read-only · net=none)"
+        : policySummary.mode === "sandbox"
+          ? `sandbox (${policySummary.isolation_backend ?? "fail-closed"} · net=none)`
+          : "normal (unrestricted)";
+    lines.push(row(t("hud.mode"), modeDetail));
+    const planSnap = ctx.runtime.plan.approvalStatus(ctx.currentTarget, ctx.runtime.targetSha256);
+    if (planSnap.plan) {
+      lines.push(row(t("hud.plan"), `${planSnap.status} · ${planSnap.plan.plan_sha256.slice(0, 12)}… · ${planSnap.plan.goal.slice(0, 48)}`));
+    }
     if (ctx.activeProfile)
       lines.push(
         row(t("status.profile"), `${ctx.activeProfile.id} (${ctx.activeProfile.summary})`),
@@ -214,6 +242,12 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
       "status",
       {
         session: ctx.session.id,
+        target_sha256: ctx.runtime.targetSha256,
+        mode: policySummary.mode,
+        policy: policySummary,
+        plan: planSnap.plan
+          ? { status: planSnap.status, plan_sha256: planSnap.plan.plan_sha256, goal: planSnap.plan.goal }
+          : null,
         profile: ctx.activeProfile?.id ?? null,
         rea: ctx.rea
           ? {
@@ -673,8 +707,25 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
     ui?.setBusy((t) => t("sessionResult.restoring"));
     try {
       const source = sessionInfoFromSummary(loaded.summary);
-      const continuation = await forkSession(source, loaded.messages, loaded.summary.target, ctx.modelId, {label: "resume", rootDir: ctx.sessionsRootDir});
+      const savedMeta = await readOmrMeta(source.dir);
+      const inheritedMode = ctx.opts.modeExplicit
+        ? ctx.opts.mode
+        : (savedMeta.mode ?? ctx.runtime.policy.mode);
+      const inheritedSandbox =
+        ctx.opts.sandboxBackend !== "auto"
+          ? ctx.opts.sandboxBackend
+          : (savedMeta.sandboxBackend ?? ctx.runtime.policy.sandboxPreference);
+      const continuation = await forkSession(source, loaded.messages, loaded.summary.target, ctx.modelId, {
+        label: "resume",
+        rootDir: ctx.sessionsRootDir,
+        mode: inheritedMode,
+        sandboxBackend: inheritedSandbox,
+        targetSha256: savedMeta.targetSha256,
+      });
       await ctx.switchSession(continuation, {source, kind: "resume"});
+      ctx.runtime.policy.setMode(inheritedMode, inheritedSandbox);
+      await ctx.initializePolicy();
+      await ctx.persistMeta();
       await ctx.ensureConnected();
       const originalGoal = loaded.messages.find(message => message.role === "user")?.content;
       if (typeof originalGoal === "string") await ctx.runtime.task.initializeGoal(stripInternalPromptNotes(originalGoal));
@@ -855,7 +906,13 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
         messages,
         ctx.currentTarget,
         ctx.modelController.modelInfo?.config.model ?? null,
-        { label, rootDir: ctx.sessionsRootDir },
+        {
+          label,
+          rootDir: ctx.sessionsRootDir,
+          mode: ctx.runtime.policy.mode,
+          sandboxBackend: ctx.runtime.policy.sandboxPreference,
+          targetSha256: ctx.runtime.targetSha256,
+        },
       );
       await ctx.switchSession(forked);
       await ctx.syncLocalStatus();

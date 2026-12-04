@@ -6,7 +6,7 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import type { BrokerOutcome } from "./broker.js";
 import { ConcurrencyLimiter } from "./concurrency.js";
 import { writeJsonAtomic } from "./durable.js";
-import { runSessionScript, scrubbedEnv, type RunFailure, type RunOutcome } from "./exec.js";
+import { runSessionScript, scrubbedEnv, type RunFailure, type RunOutcome, type RunRequest } from "./exec.js";
 import type { ExecutionStore } from "./execution.js";
 import { parseToolSchema, validateToolValue, type JsonSchema } from "./jsonSchema.js";
 import type { LocalTool } from "./localTools.js";
@@ -126,7 +126,13 @@ export class ForgeRegistry {
   private readonly active = new Map<string, string>();
   private readonly writer = new ConcurrencyLimiter(1);
   private ready: Promise<void> | null = null;
-  constructor(directory: string, private readonly sessionId: string, private readonly trace?: ExecutionStore, private readonly validateName?: (name: string) => void) { this.directory = join(directory, "forge"); }
+  constructor(
+    directory: string,
+    private readonly sessionId: string,
+    private readonly trace?: ExecutionStore,
+    private readonly validateName?: (name: string) => void,
+    private readonly sandboxOptions?: (() => RunRequest["sandbox"]) | undefined,
+  ) { this.directory = join(directory, "forge"); }
   private versionDir(id: string, version: string): string { identity(id, version); return join(this.directory, id, version); }
   private async json(path: string): Promise<unknown> {
     if ((await stat(path)).size > 4_194_304) throw new Error(`Forge record exceeds 4 MiB: ${path}`);
@@ -228,8 +234,12 @@ export class ForgeRegistry {
   private async execute(record: ForgeRecord, code: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<Omit<FixtureRun, "id" | "passed">> {
     signal?.throwIfAborted(); validateToolValue(input, record.manifest.inputSchema);
     if (Buffer.byteLength(JSON.stringify(input)) > 1_048_576) throw new Error("Forge input exceeds 1 MiB");
+    const sandbox = this.sandboxOptions?.();
+    if (sandbox?.enabled && record.manifest.network) {
+      return { run: { ok: false, error: "Sandbox mode blocks Forge tools declaring network: true." }, problem: "Sandbox mode forbids network=true Forge execution." };
+    }
     const directory = join(this.directory, "executions", randomUUID()); await mkdir(directory, { recursive: true, mode: 0o700 });
-    const run = await runSessionScript({ scriptsDir: directory, script: `tool.${extension(record.manifest.interpreter)}`, code, stdin: `${JSON.stringify(input)}\n`, timeoutSec: record.manifest.timeoutSec, network: record.manifest.network, signal });
+    const run = await runSessionScript({ scriptsDir: directory, script: `tool.${extension(record.manifest.interpreter)}`, code, stdin: `${JSON.stringify(input)}\n`, timeoutSec: record.manifest.timeoutSec, network: record.manifest.network, ...(sandbox ? { sandbox } : {}), signal });
     if ("error" in run) return { run, problem: run.error };
     if (!run.ok || run.sha256 !== record.manifest.codeSha256 || run.droppedBytes > 0) return { run, problem: "Script failed, was interrupted, changed hash or produced truncated output" };
     try { const output: unknown = JSON.parse(run.stdout); validateToolValue(output, record.manifest.outputSchema); return { run, output }; }

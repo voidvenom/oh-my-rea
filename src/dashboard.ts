@@ -11,11 +11,20 @@ import {
 import type { SessionInfo } from "./session.js";
 import type { SubagentGraphSnapshot } from "./subagent.js";
 import type { InvestigationSnapshot } from "./investigation.js";
+import type { ExecutionMode, PolicySummary } from "./policy.js";
 
 export type DashboardTool = JournalToolEntry;
 
+export interface DashboardPolicyState {
+  readonly targetSha256: string | null;
+  readonly mode: ExecutionMode;
+  readonly policy: PolicySummary;
+}
+
 export interface DashboardSnapshot {
-  session: { id: string; dir: string; target: string | null };
+  session: { id: string; dir: string; target: string | null; target_sha256: string | null };
+  mode: ExecutionMode;
+  policy: PolicySummary | null;
   phase: "unstarted" | "running" | "ended";
   outcome: string | null;
   started_at: string | null;
@@ -58,14 +67,18 @@ export const readSnapshot = async (
   omrTarget: string | null,
   tailer = new JournalTailer(session.journalPath),
   investigation: (() => InvestigationSnapshot) | undefined = undefined,
+  policy: (() => DashboardPolicyState) | undefined = undefined,
 ): Promise<DashboardSnapshot> => {
   const [state, report, subagents] = await Promise.all([
     tailer.sync(),
     readFileTail(session.reportPath, REPORT_TAIL_LIMIT),
     readSubagentsFile(session.dir),
   ]);
+  const pol = policy?.();
   return {
-    session: { id: session.id, dir: session.dir, target: omrTarget },
+    session: { id: session.id, dir: session.dir, target: omrTarget, target_sha256: pol?.targetSha256 ?? null },
+    mode: pol?.mode ?? "normal",
+    policy: pol?.policy ?? null,
     phase: state.phase,
     outcome: state.outcome,
     started_at: state.started_at,
@@ -242,6 +255,7 @@ export class Dashboard {
     private readonly target: () => string | null,
     tailer?: JournalTailer,
     private readonly investigation?: (() => InvestigationSnapshot) | undefined,
+    private readonly policy?: (() => DashboardPolicyState) | undefined,
   ) {
     this.tailer = tailer ?? new JournalTailer(session.journalPath);
   }
@@ -310,12 +324,16 @@ export class Dashboard {
           this.readReportCached(),
           readSubagentsFile(this.session.dir),
         ]);
+        const pol = this.policy?.();
         const snapshot: DashboardSnapshot = {
           session: {
             id: this.session.id,
             dir: this.session.dir,
             target: this.target(),
+            target_sha256: pol?.targetSha256 ?? null,
           },
+          mode: pol?.mode ?? "normal",
+          policy: pol?.policy ?? null,
           phase: state.phase,
           outcome: state.outcome,
           started_at: state.started_at,

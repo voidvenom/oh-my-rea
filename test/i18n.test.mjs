@@ -134,7 +134,25 @@ test("the CLI loads only its selected catalog, saves language additively and pre
           event.session_dir ? { ...event, session_dir: "<session>" } : event);
       });
     const expected = [
-      { schema: "omr-events/v1", type: "session.start", session_dir: "<session>", target: null, model: "no-model", profile: null },
+      {
+        schema: "omr-events/v1",
+        type: "session.start",
+        session_dir: "<session>",
+        target: null,
+        target_sha256: null,
+        model: "no-model",
+        profile: null,
+        mode: "normal",
+        policy: {
+          mode: "normal",
+          read_only: false,
+          network: "host",
+          isolation_backend: null,
+          isolation_active: false,
+          sandbox_preference: "auto",
+          sandbox_reason: null,
+        },
+      },
       { schema: "omr-events/v1", type: "error", message: "unknown command /missing-command; type / to open the command palette" },
       { schema: "omr-events/v1", type: "command.outcome", command: "/missing-command", status: "failed", finish_reason: null },
       { schema: "omr-events/v1", type: "session.end", outcome: "failed", session_dir: "<session>" },

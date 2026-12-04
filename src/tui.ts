@@ -68,6 +68,10 @@ import {
   type UrlRejectReason,
   type ValidatedBaseUrl,
 } from "./customEndpoint.js";
+import type { PlanApprovalStatus } from "./plan.js";
+import type { ExecutionMode, PolicySummary } from "./policy.js";
+import type { AskUserRequest, AskUserResponse } from "./askUser.js";
+import { QuestionModalController } from "./tuiQuestionModal.js";
 import { ROUTER_PRODUCTS, type ResolvedProvider } from "./providers.js";
 import {
   stripInternalPromptNotes,
@@ -122,8 +126,12 @@ export interface UiStatus {
   /** Context window usage; percent is 0–100 against `window` tokens. */
   context: { tokens: number; window: number; percent: number; source?: "provider" | "estimate"; windowSource?: string | undefined };
   target: string | null;
+  targetSha256?: string | null;
   magic: TargetMagic | null;
   provider: string | null;
+  mode?: ExecutionMode;
+  policy?: PolicySummary;
+  planStatus?: { status: PlanApprovalStatus; digest: string } | null;
   reaConnected: boolean;
   reaTools: number;
   candidates: readonly string[];
@@ -617,6 +625,9 @@ export class TerminalUi {
     selectedRow: 0,
     query: "",
   };
+  private readonly questionModal = new QuestionModalController(() =>
+    this.paint(),
+  );
 
   private busy: string | LocalizedMessage | null = null;
   private readonly subagentActivity = new Map<string, LocalizedMessage>();
@@ -876,6 +887,31 @@ export class TerminalUi {
     this.paint();
   }
 
+  get isQuestionOpen(): boolean {
+    return this.questionModal.isOpen();
+  }
+
+  async askUser(
+    request: AskUserRequest,
+    signal?: AbortSignal,
+  ): Promise<AskUserResponse> {
+    if (this.picker.open) this.options.onModelPickerClosed?.();
+    this.discardWizard();
+    this.picker.open = false;
+    this.picker.scanning = false;
+    this.sessionPicker.open = false;
+    this.paletteOpen = false;
+    this.outputExpanded = false;
+    this.outputDrawerOpen = false;
+    try {
+      const promise = this.questionModal.open(request, signal);
+      this.syncFlowTimer();
+      return await promise;
+    } finally {
+      this.syncFlowTimer();
+    }
+  }
+
   private filteredSessionPickerRows(): SavedSessionSummary[] {
     const q = this.sessionPicker.query.trim().toLowerCase();
     if (!q) return [...this.sessionPicker.sessions];
@@ -921,6 +957,7 @@ export class TerminalUi {
   }
 
   stop(): void {
+    this.questionModal.cancel("UI stopped");
     if (!this.started) return;
     this.started = false;
     process.stdin.off("data", this.onData);
@@ -1617,6 +1654,7 @@ export class TerminalUi {
 
   private shouldAnimate(): boolean {
     if (!this.started) return false;
+    if (this.questionModal.isOpen()) return false;
     if (this.busy !== null || this.subagentActivity.size > 0) return true;
     if (this.networkGuard !== null && this.networkGuard.state !== "restored") {
       return true;
@@ -1684,6 +1722,7 @@ export class TerminalUi {
     this.pasteMode = false;
     if (!raw || isKlipperImagePlaceholder(raw)) {
       if (
+        !this.questionModal.isOpen() &&
         !this.picker.open &&
         !this.sessionPicker.open &&
         !this.outputExpanded
@@ -1692,6 +1731,10 @@ export class TerminalUi {
         return;
       }
       this.paint();
+      return;
+    }
+    if (this.questionModal.isOpen()) {
+      this.questionModal.handlePlain(raw.replace(/\s+/g, " "));
       return;
     }
     if (this.picker.open) {
@@ -1865,6 +1908,10 @@ export class TerminalUi {
   }
 
   private scrollByWheel(deltaUpLines: number): void {
+    if (this.questionModal.isOpen()) {
+      this.questionModal.scrollBy(deltaUpLines);
+      return;
+    }
     if (this.picker.open) {
       const rows = this.pickerRows();
       if (rows.length > 0) {
@@ -1920,6 +1967,13 @@ export class TerminalUi {
 
     const isMotion = (btn & 32) === 32;
     const baseBtn = btn & 3;
+
+    if (this.questionModal.isOpen()) {
+      if (!isRelease && !isMotion && baseBtn === 0) {
+        this.questionModal.handleClick(row1Based, this.i18n);
+      }
+      return;
+    }
 
     // Allow left-clicking rows inside the interactive Session Picker modal
     if (this.sessionPicker.open) {
@@ -2268,7 +2322,9 @@ export class TerminalUi {
             return;
           }
         }
-        if (this.picker.open) {
+        if (this.questionModal.isOpen()) {
+          this.questionModal.handlePlain(decoded.replace(/\s+/g, " "));
+        } else if (this.picker.open) {
           this.handlePickerPlain(decoded.replace(/\s+/g, " "));
         } else if (this.sessionPicker.open) {
           this.handleSessionPickerPlain(decoded.replace(/\s+/g, " "));
@@ -2312,6 +2368,10 @@ export class TerminalUi {
 
   private handlePlain(text: string): void {
     if (!text) return;
+    if (this.questionModal.isOpen()) {
+      this.questionModal.handlePlain(text);
+      return;
+    }
     if (this.picker.open) {
       this.handlePickerPlain(text);
       return;
@@ -2340,6 +2400,10 @@ export class TerminalUi {
   }
 
   private handleKey(sequence: string): void {
+    if (this.questionModal.isOpen()) {
+      this.questionModal.handleKey(sequence, this.i18n);
+      return;
+    }
     if (this.picker.open) {
       this.handlePickerKey(sequence);
       return;
@@ -4315,6 +4379,15 @@ export class TerminalUi {
   renderFrame(cols: number, rows: number): RenderedFrame {
     const safeCols = Math.max(24, cols);
     const safeRows = Math.max(8, rows);
+    if (this.questionModal.isOpen()) {
+      return this.questionModal.renderFrame(
+        safeCols,
+        safeRows,
+        this.theme,
+        this.i18n,
+        (c, t, h, bc, tc) => this.renderBoxTop(c, t, h, bc, tc),
+      );
+    }
     if (this.picker.open) {
       return this.renderModelPickerModalFrame(safeCols, safeRows);
     }
@@ -4578,6 +4651,12 @@ export class TerminalUi {
       ? basenameOf(this.status.target)
       : this.i18n.t("hud.noTarget");
     const magicBadge = this.status.magic ? ` · ${this.status.magic.label}` : "";
+    const topModeBadge =
+      this.status.mode === "plan"
+        ? ` ${t.amber}[PLAN·RO]${t.reset}`
+        : this.status.mode === "sandbox"
+          ? ` ${this.status.policy?.isolation_active ? t.emerald : t.crimson}[SANDBOX:${this.status.policy?.isolation_backend ?? "LOCKED"}]${t.reset}`
+          : "";
     const pulseBits = cols >= 68 ? 8 : 6;
     const pulse =
       this.isFlowEnabled() && cols >= 54
@@ -4592,9 +4671,9 @@ export class TerminalUi {
       const leftPlainBudget = Math.max(10, cols - 26);
       const targetClipped = truncateAnsi(
         `${targetLabel}${magicBadge}`,
-        Math.max(8, leftPlainBudget - 12),
+        Math.max(8, leftPlainBudget - 12 - visibleWidth(topModeBadge)),
       );
-      const left = `${t.border}╭─ ${t.reset}${t.neonMint}${t.bold}◈ OMR${t.reset}${t.border} ─ ${t.reset}${t.fgBright}${t.bold}${targetClipped}${t.reset}${pulse}`;
+      const left = `${t.border}╭─ ${t.reset}${t.neonMint}${t.bold}◈ OMR${t.reset}${t.border} ─ ${t.reset}${t.fgBright}${t.bold}${targetClipped}${t.reset}${topModeBadge}${pulse}`;
       const right = ` ${reaState}${t.border} ─╮${t.reset}`;
       const fill = Math.max(0, cols - visibleWidth(left) - visibleWidth(right));
       return truncateAnsi(
@@ -4604,12 +4683,12 @@ export class TerminalUi {
     }
 
     const leftWidth = cols - hudWidth;
-    const targetBudget = Math.max(8, leftWidth - (pulse ? 28 : 15));
+    const targetBudget = Math.max(8, leftWidth - (pulse ? 28 : 15) - visibleWidth(topModeBadge));
     const targetClipped = truncateAnsi(
       `${targetLabel}${magicBadge}`,
       targetBudget,
     );
-    const leftPart = `${t.border}╭─ ${t.reset}${t.neonMint}${t.bold}◈ OMR${t.reset}${t.border} ─ ${t.reset}${t.fgBright}${t.bold}${targetClipped}${t.reset}${pulse}`;
+    const leftPart = `${t.border}╭─ ${t.reset}${t.neonMint}${t.bold}◈ OMR${t.reset}${t.border} ─ ${t.reset}${t.fgBright}${t.bold}${targetClipped}${t.reset}${topModeBadge}${pulse}`;
     const leftFill = Math.max(0, leftWidth - visibleWidth(leftPart) - 1);
     const leftComplete = `${leftPart}${t.border}${hline(leftFill)}┬${t.reset}`;
 
@@ -5124,8 +5203,46 @@ export class TerminalUi {
         ),
       );
     }
+    if (this.status.targetSha256) {
+      rows.push(
+        kv(
+          this.i18n.t("hud.sha256"),
+          `${this.status.targetSha256.slice(0, 12)}…`,
+          t.subtle,
+        ),
+      );
+    }
     if (this.status.provider) {
       rows.push(kv(this.i18n.t("hud.provider"), this.status.provider, t.emerald));
+    }
+    if (this.status.mode) {
+      const mode = this.status.mode;
+      const pol = this.status.policy;
+      const modeVal =
+        mode === "plan"
+          ? "plan (ro)"
+          : mode === "sandbox"
+            ? `sandbox (${pol?.isolation_backend ?? "fail-closed"})`
+            : "normal";
+      const modeColor =
+        mode === "plan"
+          ? t.amber
+          : mode === "sandbox"
+            ? pol?.isolation_active
+              ? t.emerald
+              : t.crimson
+            : t.muted;
+      rows.push(kv(this.i18n.t("hud.mode"), modeVal, modeColor));
+    }
+    if (this.status.planStatus && this.status.planStatus.status !== "none") {
+      const p = this.status.planStatus;
+      const pColor =
+        p.status === "approved"
+          ? t.emerald
+          : p.status === "drifted"
+            ? t.crimson
+            : t.amber;
+      rows.push(kv(this.i18n.t("hud.plan"), `${p.status} ${p.digest.slice(0, 8)}…`, pColor));
     }
     const shortModel =
       this.status.model === "no-model" ? this.i18n.t("status.noModel")
@@ -5549,6 +5666,12 @@ export class TerminalUi {
       this.status.effort !== "auto"
         ? ` ${t.neonCyan}[${this.status.effort}]${t.reset}`
         : "";
+    const statusModeTag =
+      this.status.mode === "plan"
+        ? ` ${t.amber}[PLAN]${t.reset}`
+        : this.status.mode === "sandbox"
+          ? ` ${this.status.policy?.isolation_active ? t.emerald : t.crimson}[SBX:${this.status.policy?.isolation_backend ?? "!"}]${t.reset}`
+          : "";
     const hasTps =
       typeof this.status.tps === "number" &&
       Number.isFinite(this.status.tps) &&
@@ -5620,7 +5743,7 @@ export class TerminalUi {
     }
     const rightW = visibleWidth(rightRendered);
     const leftBudget = Math.max(8, width - rightW - 2);
-    const metrics = effortTag + tpsTag + ctxTag +
+    const metrics = effortTag + statusModeTag + tpsTag + ctxTag +
       `${t.muted} · ${this.i18n.t("status.evidence")}:${t.reset}${t.neonMint}${this.ledgerCount(this.status.evidence)}${t.reset}` +
       `${t.muted} · ${this.i18n.t("status.unknowns")}:${t.reset}${(this.status.unknowns ?? 0) > 0 ? t.amber : t.muted}${this.ledgerCount(this.status.unknowns)}${t.reset}` +
       `${t.muted} · ${this.i18n.t("status.journal")}:${this.status.journal}${tokTag}${scrollTag}${t.reset}`;

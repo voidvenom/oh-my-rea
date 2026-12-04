@@ -11,6 +11,7 @@ import {
 } from "./prompts.js";
 import { CommandRegistry } from "./runtime/commandRegistry.js";
 import { OmrContext, type OmrRuntimeDeps } from "./runtime/context.js";
+import { registerModeHandlers } from "./runtime/handlers/modeHandlers.js";
 import { registerSessionHandlers } from "./runtime/handlers/sessionHandlers.js";
 import { registerSystemHandlers } from "./runtime/handlers/systemHandlers.js";
 import { registerWorkflowHandlers } from "./runtime/handlers/workflowHandlers.js";
@@ -18,6 +19,7 @@ import { OutputSink } from "./runtime/output.js";
 import { runPlainRepl } from "./runtime/plainRepl.js";
 import { createSession } from "./session.js";
 import {
+  computeTargetSha256,
   detectTarget,
   listTargetCandidates,
   resolveTargetPath,
@@ -33,6 +35,7 @@ export const createDefaultCommandRegistry = (): CommandRegistry => {
   registerWorkflowHandlers(registry);
   registerSessionHandlers(registry);
   registerSystemHandlers(registry);
+  registerModeHandlers(registry);
   return registry;
 };
 
@@ -70,13 +73,17 @@ export const runOmr = async (
     const currentTarget = opts.target
       ? resolveTargetPath(opts.target, cwd)
       : uiEnabled ? (candidates.length === 1 ? candidates[0]! : null) : await detectTarget(cwd);
-    const currentMagic = await inspectTargetMagic(currentTarget);
+    const [currentMagic, targetSha256] = await Promise.all([
+      inspectTargetMagic(currentTarget),
+      computeTargetSha256(currentTarget),
+    ]);
     const session = await createSession(currentTarget, null, { rootDir: deps?.sessionsRootDir });
     await languageReady;
     ctx = new OmrContext({
       opts, cwd, env, sources, sessionsRootDir: deps?.sessionsRootDir,
-      output, session, currentTarget, currentMagic, deps,
+      output, session, currentTarget, currentMagic, targetSha256, deps,
     });
+    await ctx.initializePolicy();
     await ctx.persistMeta();
     if (uiEnabled) ctx.modelController.beginCapabilityHydration();
     else await ctx.modelController.hydrateActiveCapabilities();
@@ -84,6 +91,9 @@ export const runOmr = async (
     output.emit("session.start", {
       session_dir: session.dir,
       target: ctx.currentTarget,
+      target_sha256: ctx.runtime.targetSha256,
+      mode: ctx.runtime.policy.mode,
+      policy: ctx.runtime.policy.summary(),
       model: ctx.modelId,
       profile: ctx.activeProfile?.id ?? null,
     });
@@ -95,7 +105,10 @@ export const runOmr = async (
         modelProvider: ctx.modelController.modelInfo?.config.providerId ?? null,
         effort: ctx.modelController.modelInfo?.config.reasoningEffort ?? "auto",
         target: ctx.currentTarget,
+        targetSha256: ctx.runtime.targetSha256,
         magic: ctx.currentMagic,
+        mode: ctx.runtime.policy.mode,
+        policy: ctx.runtime.policy.summary(),
         candidates,
         session: session.id,
       });

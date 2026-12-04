@@ -17,6 +17,7 @@ import { SessionScriptRuns } from "./scriptRuns.js";
 import { scriptInterpreterSummary } from "./scriptPlatform.js";
 import { readGuide, withOperatorPrecedence } from "./guide.js";
 import type { ChatImageBlock, ChatMessage, ToolDefinition } from "./model.js";
+import type { ExecutionMode, PolicyDecision, SessionPolicy } from "./policy.js";
 import {
   captureScreenshot,
   inspectImageForensics,
@@ -839,6 +840,16 @@ export interface BrokerOptions {
   readonly onSessionMutation?: (event: SessionMutationEvent) => void;
   readonly browser?: BrowserManager | undefined;
   readonly currentTarget?: (() => string | null) | undefined;
+  readonly policy?: SessionPolicy | undefined;
+  readonly sandboxSessionDir?: (() => string | null) | undefined;
+  readonly onPolicyDenied?:
+    | ((detail: {
+        readonly tool: string;
+        readonly mode: ExecutionMode;
+        readonly code: string;
+        readonly reason: string;
+      }) => void)
+    | undefined;
   /** Session `scripts/` directory used by `omr_run`; `null` when no session is active. */
   readonly scriptsDir?: (() => string | null) | undefined;
   readonly scriptRuns?: SessionScriptRuns;
@@ -899,6 +910,18 @@ export const summarizeToolCall = (
     const nestedName = asString(args["name"]);
     if (nestedName) effectiveName = nestedName;
     effectiveArgs = asRecord(args["arguments"]) ?? {};
+  }
+  if (effectiveName === "omr_ask_user") {
+    const title = asString(effectiveArgs["title"]).trim();
+    const firstQ = asRecord(asArray(effectiveArgs["questions"])[0]);
+    const hdr = asString(firstQ?.["header"]).trim();
+    const qText = asString(firstQ?.["question"]).trim();
+    const preview = title || (hdr && qText ? `${hdr}: ${qText}` : qText || hdr);
+    return {
+      displayTool:
+        name === "rea_call" ? `rea_call→${effectiveName}` : effectiveName,
+      summary: preview ? clip(preview, 56) : "",
+    };
   }
   const priorityKeys = [
     "workflow",
@@ -1051,7 +1074,11 @@ export class ReaBroker {
     this.catalogKey = key; this.compactedDefs.clear(); this.listCache.clear();
   }
 
-  catalogVersion(): string { this.syncCatalog(); return this.catalogKey; }
+  catalogVersion(): string {
+    this.syncCatalog();
+    const p = this.options.policy;
+    return `${this.catalogKey}:${p?.mode ?? "normal"}:${p?.sandboxProbe?.active?.id ?? "none"}`;
+  }
   private assertCatalogVersion(expected?: string): void {
     if (expected !== undefined && this.catalogVersion() !== expected) throw new InvocationNotDispatchedError("Tool catalog changed since the model request; inspect the updated schema and retry. No tool was dispatched.");
   }
@@ -1126,16 +1153,102 @@ export class ReaBroker {
     return selected;
   }
 
+  private policyDecisionFor(
+    name: string,
+    args: Record<string, unknown>,
+  ): PolicyDecision {
+    const policy = this.options.policy;
+    if (!policy) {
+      return { allowed: true, mode: "normal", reason: null, code: null };
+    }
+    this.syncCatalog();
+    const localList = this.options.localTools?.() ?? [];
+    if (name === "rea_call") {
+      const nestedName = asString(args["name"]).trim();
+      const nestedArgs = asRecord(args["arguments"]) ?? {};
+      const localNested = localList.find(
+        (t) => t.definition.function.name === nestedName,
+      );
+      const resolvedNested = this.resolved.get(nestedName);
+      return policy.checkBrokerCall("rea_call", args, {
+        backend: localNested ? "local" : resolvedNested?.backend,
+        canonicalName: resolvedNested?.canonicalName ?? (nestedName || undefined),
+        readOnlyHint: resolvedNested?.tool.readOnly,
+        localReadOnly: localNested ? localNested.readOnly(nestedArgs) : undefined,
+        currentTarget: this.options.currentTarget?.() ?? null,
+      });
+    }
+    const local = localList.find((t) => t.definition.function.name === name);
+    const resolved = this.resolved.get(name);
+    return policy.checkBrokerCall(name, args, {
+      backend: local ? "local" : resolved?.backend,
+      canonicalName: resolved?.canonicalName,
+      readOnlyHint: resolved?.tool.readOnly,
+      localReadOnly: local ? local.readOnly(args) : undefined,
+      currentTarget: this.options.currentTarget?.() ?? null,
+    });
+  }
+
+  /** Whether the active session policy permits invoking `name` with `args`. */
+  isAllowedByPolicy(name: string, args: Record<string, unknown> = {}): boolean {
+    return this.policyDecisionFor(name, args).allowed;
+  }
+
+  private denyOutcome(
+    tool: string,
+    decision: PolicyDecision,
+  ): BrokerOutcome {
+    const reason = decision.reason ?? `Denied by ${decision.mode} policy.`;
+    const code = decision.code ?? "policy_denied";
+    this.options.onPolicyDenied?.({
+      tool,
+      mode: decision.mode,
+      code,
+      reason,
+    });
+    return {
+      tool,
+      text: `[policy denied (${code}): ${reason}]`,
+      isError: true,
+      durationMs: 0,
+      evidenceIds: [],
+    };
+  }
+
   definitions(context?: ToolSelectionContext): ToolDefinition[] {
-    const local = this.checkedLocalTools();
+    const policy = this.options.policy;
+    const mode = policy?.mode ?? "normal";
+    const local = this.checkedLocalTools().filter((tool) => {
+      if (mode === "plan") {
+        const n = tool.definition.function.name;
+        if (n === "omr_sandbox_exec" || n === "omr_forge" || n.startsWith("forge_")) {
+          return false;
+        }
+      }
+      return true;
+    });
     const localNames = new Set(local.map(tool => tool.definition.function.name));
-    const selected = this.resolveSelectedTools(context, true, local).filter(tool => !localNames.has(tool.name));
-    const key = selected.map((tool) => tool.name).join(",");
+    const selected = this.resolveSelectedTools(context, true, local).filter((tool) => {
+      if (localNames.has(tool.name)) return false;
+      if (!policy || mode === "normal") return true;
+      const entry = this.resolved.get(tool.name);
+      return policy.checkBrokerCall(tool.name, {}, {
+        backend: entry?.backend,
+        canonicalName: entry?.canonicalName,
+        readOnlyHint: tool.readOnly,
+        currentTarget: context?.targetPath ?? null,
+      }).allowed;
+    });
+    const meta = META_TOOLS.filter((tool) => {
+      if (mode === "plan" && tool.function.name === "omr_run") return false;
+      return true;
+    });
+    const key = `${mode}:${selected.map((tool) => tool.name).join(",")}:${meta.map((t) => t.function.name).join(",")}`;
     const cached = this.listCache.get(key);
     if (cached) return [...cached, ...local.map(tool => tool.definition)];
     const built = [
       ...selected.map((tool) => this.definitionFor(tool)),
-      ...META_TOOLS.map(tool => tool.function.name !== "omr_run" ? tool : {
+      ...meta.map(tool => tool.function.name !== "omr_run" ? tool : {
         ...tool, function: { ...tool.function, description: `${tool.function.description} ${scriptInterpreterSummary()}` },
       }),
     ];
@@ -1146,10 +1259,31 @@ export class ReaBroker {
 
   /**
    * Route-only direct tool names for the system prompt. Sticky promotions are
-   * excluded so the system prompt changes only when the target route changes.
+   * excluded so the system prompt changes only when the target route or mode changes.
    */
   directNames(context?: ToolSelectionContext): string[] {
-    return [...new Set([...this.resolveSelectedTools(context, false).map(tool => tool.name), ...this.checkedLocalTools().map(tool => tool.definition.function.name)])];
+    const policy = this.options.policy;
+    const mode = policy?.mode ?? "normal";
+    const route = this.resolveSelectedTools(context, false)
+      .filter((tool) => {
+        if (!policy || mode === "normal") return true;
+        const entry = this.resolved.get(tool.name);
+        return policy.checkBrokerCall(tool.name, {}, {
+          backend: entry?.backend,
+          canonicalName: entry?.canonicalName,
+          readOnlyHint: tool.readOnly,
+          currentTarget: context?.targetPath ?? null,
+        }).allowed;
+      })
+      .map((tool) => tool.name);
+    const local = this.checkedLocalTools()
+      .filter((tool) => {
+        if (mode !== "plan") return true;
+        const n = tool.definition.function.name;
+        return n !== "omr_sandbox_exec" && n !== "omr_forge" && !n.startsWith("forge_");
+      })
+      .map((tool) => tool.definition.function.name);
+    return [...new Set([...route, ...local])];
   }
 
   /** Whether REA or BrowserManager declared this call read-only (see {@link isReadOnlyToolCall}). */
@@ -1197,6 +1331,19 @@ export class ReaBroker {
   ): Promise<BrokerOutcome> {
     try { this.assertCatalogVersion(expectedCatalogVersion); }
     catch (error) { return { tool: name, text: error instanceof Error ? error.message : String(error), isError: true, durationMs: 0, evidenceIds: [] }; }
+    if (this.options.policy) {
+      if (
+        this.options.policy.mode === "sandbox" &&
+        !this.options.policy.sandboxProbe &&
+        (name === "omr_run" || name === "omr_sandbox_exec")
+      ) {
+        await this.options.policy.refreshSandboxProbe(this.options.scriptEnv ?? process.env);
+      }
+      const decision = this.policyDecisionFor(name, args);
+      if (!decision.allowed) {
+        return this.denyOutcome(name, decision);
+      }
+    }
     const local=this.checkedLocalTools().find(tool=>tool.definition.function.name===name);
     if (this.options.execution && (local || name === "omr_view_image" || name === "omr_screenshot")) {
       return this.options.execution.invoke({backend: local?.backend ?? "artifact", tool: name, args, readOnly: local ? local.readOnly(args) : name === "omr_view_image", binding: this.options.binding?.() ?? null}, () => this.dispatchUnrecorded(name, args, signal, onProgress, expectedCatalogVersion), signal);
@@ -1216,6 +1363,19 @@ export class ReaBroker {
     let outcome: BrokerOutcome;
     try {
       this.assertCatalogVersion(expectedCatalogVersion);
+      if (this.options.policy) {
+        if (
+          this.options.policy.mode === "sandbox" &&
+          !this.options.policy.sandboxProbe &&
+          (name === "omr_run" || name === "omr_sandbox_exec")
+        ) {
+          await this.options.policy.refreshSandboxProbe(this.options.scriptEnv ?? process.env);
+        }
+        const decision = this.policyDecisionFor(name, args);
+        if (!decision.allowed) {
+          return this.denyOutcome(name, decision);
+        }
+      }
       const local=this.options.localTools?.().find(tool=>tool.definition.function.name===name);
       outcome =
         local ? await local.invoke(args,signal) : name === "rea_tools"
@@ -1318,11 +1478,41 @@ export class ReaBroker {
     const argv = asArray(args["args"]).filter((arg): arg is string => typeof arg === "string");
     const stdin = typeof args["stdin"] === "string" ? args["stdin"] : undefined;
     const network = args["network"] === true;
+    const policy = this.options.policy;
+    let sandboxOpts:
+      | {
+          readonly enabled: true;
+          readonly sessionDir: string;
+          readonly backend?: import("./sandbox.js").SandboxBackendPreference | undefined;
+          readonly targetPath?: string | null | undefined;
+        }
+      | undefined;
+    if (policy?.mode === "sandbox") {
+      if (!policy.sandboxProbe) {
+        await policy.refreshSandboxProbe(this.options.scriptEnv ?? process.env);
+      }
+      const decision = policy.checkScriptRun(args);
+      if (!decision.allowed) {
+        return this.denyOutcome("omr_run", decision);
+      }
+      const sessionDir =
+        this.options.sandboxSessionDir?.() ?? this.rea.sessionDir ?? null;
+      if (!sessionDir) {
+        return fail("Sandbox mode requires an active session directory for omr_run.");
+      }
+      sandboxOpts = {
+        enabled: true,
+        sessionDir,
+        backend: policy.sandboxPreference,
+        targetPath: this.options.currentTarget?.() ?? null,
+      };
+    }
     const id = runs.start(script, (owner, onStart) => {
       const execute = async (): Promise<BrokerOutcome> => {
         const outcome = await runSessionScript({
           scriptsDir, script, code, args: argv, stdin, network,
           timeoutSec: null, env: this.options.scriptEnv, signal: owner,
+          ...(sandboxOpts ? { sandbox: sandboxOpts } : {}),
         }, onStart);
         if ("error" in outcome) return fail(outcome.error);
         return { tool: "omr_run", text: truncateToolResult(renderRunOutcome(outcome)), isError: !outcome.ok,

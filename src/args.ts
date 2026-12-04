@@ -1,6 +1,11 @@
 import { existsSync } from "node:fs";
 import { findCommand } from "./commands.js";
 import { parseLanguage, type Language } from "./i18n/index.js";
+import { parseExecutionMode, type ExecutionMode } from "./policy.js";
+import {
+  parseSandboxBackendPreference,
+  type SandboxBackendPreference,
+} from "./sandbox.js";
 
 export interface LaunchOptions {
   target: string | null;
@@ -13,6 +18,9 @@ export interface LaunchOptions {
   version: boolean;
   model: string | null;
   profile: string | null;
+  mode: ExecutionMode;
+  modeExplicit: boolean;
+  sandboxBackend: SandboxBackendPreference;
   dashboard: boolean;
   lang?: Language;
   subcommand?: { name: "setup" | "update" | "changelog"; args: string[] };
@@ -47,6 +55,9 @@ export const parseArgs = (argv: string[]): LaunchOptions => {
     version: false,
     model: null,
     profile: null,
+    mode: "normal",
+    modeExplicit: false,
+    sandboxBackend: "auto",
     dashboard: false,
     resume: null,
   };
@@ -61,6 +72,20 @@ export const parseArgs = (argv: string[]): LaunchOptions => {
       const value = parseLanguage(arg === "--lang" ? args[++index] : arg.slice("--lang=".length));
       if (!value) throw new LanguageArgumentError();
       opts.lang = value;
+    } else if (arg === "--mode" || arg.startsWith("--mode=")) {
+      const raw = arg === "--mode" ? args[++index] : arg.slice("--mode=".length);
+      const parsed = parseExecutionMode(raw);
+      if (!parsed) throw new InvalidModeArgumentError(arg, raw ?? "");
+      opts.mode = parsed;
+      opts.modeExplicit = true;
+    } else if (arg === "--sandbox-backend" || arg.startsWith("--sandbox-backend=")) {
+      const raw =
+        arg === "--sandbox-backend"
+          ? args[++index]
+          : arg.slice("--sandbox-backend=".length);
+      const parsed = parseSandboxBackendPreference(raw);
+      if (!parsed) throw new InvalidModeArgumentError(arg, raw ?? "");
+      opts.sandboxBackend = parsed;
     }
     else if (arg === "--resume") opts.resume = "last";
     else if (arg.startsWith("--resume=")) {
@@ -114,4 +139,14 @@ export class LanguageArgumentError extends Error {
 
 export class MissingArgumentError extends Error {
   constructor(readonly flag: string) { super(`${flag} requires a value`); }
+}
+
+export class InvalidModeArgumentError extends Error {
+  constructor(readonly flag: string, readonly value: string) {
+    super(
+      flag.startsWith("--sandbox-backend")
+        ? `--sandbox-backend requires auto, bwrap, docker, or podman (got "${value}")`
+        : `--mode requires normal, plan, or sandbox (got "${value}")`,
+    );
+  }
 }

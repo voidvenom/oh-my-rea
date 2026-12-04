@@ -9,6 +9,7 @@ import type { ChatImageBlock } from "./model.js";
 import { InvocationNotDispatchedError } from "./execution.js";
 import { resources } from "./resources.js";
 import { ownsProcessGroup, sessionLauncher, terminateOwnedProcess } from "./ownedProcess.js";
+import type { McpElicitResult } from "./askUser.js";
 
 export class ReaLauncherMissingError extends Error {
   constructor() {
@@ -66,6 +67,13 @@ export interface ReaConnectOptions {
   readonly toolTimeoutMs?: number;
   /** Fired once when the REA child exits without omr asking it to. */
   readonly onLost?: (detail: string) => void;
+  /** Handles server-initiated MCP `elicitation/create` requests (`form` mode). */
+  readonly onElicit?:
+    | ((
+        params: Record<string, unknown>,
+        signal?: AbortSignal,
+      ) => Promise<McpElicitResult>)
+    | undefined;
 }
 
 export interface ReaPort {
@@ -304,14 +312,55 @@ export class Rea implements ReaPort {
 
     let rea: Rea | null = null;
     let earlyCatalogChange = false;
-    const client = new Client({ name: "omr", version: VERSION }, { jsonSchemaValidator: createLazyValidatorProvider(new AjvJsonSchemaValidator()), listChanged: {
-      tools: { autoRefresh: false, debounceMs: 0, onChanged: () => {
-        if (rea) rea.invalidateCatalog(); else earlyCatalogChange = true;
-      } },
-      prompts: { autoRefresh: false, debounceMs: 0, onChanged: () => {
-        if (rea) { rea.promptCache = null; rea.promptGeneration++; }
-      } },
-    } });
+    const client = new Client(
+      { name: "omr", version: VERSION },
+      {
+        ...(options.onElicit ? { capabilities: { elicitation: { form: {} } } } : {}),
+        jsonSchemaValidator: createLazyValidatorProvider(
+          new AjvJsonSchemaValidator(),
+        ),
+        listChanged: {
+          tools: {
+            autoRefresh: false,
+            debounceMs: 0,
+            onChanged: () => {
+              if (rea) rea.invalidateCatalog();
+              else earlyCatalogChange = true;
+            },
+          },
+          prompts: {
+            autoRefresh: false,
+            debounceMs: 0,
+            onChanged: () => {
+              if (rea) {
+                rea.promptCache = null;
+                rea.promptGeneration++;
+              }
+            },
+          },
+        },
+      },
+    );
+    if (options.onElicit) {
+      const elicitHandler = options.onElicit;
+      client.setRequestHandler("elicitation/create", async (request, ctx) => {
+        try {
+          const reqSignal = ctx.mcpReq.signal;
+          const sig = rea
+            ? AbortSignal.any([reqSignal, rea.lifetime.signal])
+            : reqSignal;
+          const result = await elicitHandler(
+            (asRecord(request.params) ?? {}) as Record<string, unknown>,
+            sig,
+          );
+          return result.action === "accept"
+            ? { action: "accept" as const, content: { ...result.content } }
+            : { action: result.action };
+        } catch {
+          return { action: "cancel" as const };
+        }
+      });
+    }
     const abortStartup = (): void => {
       void releaseOwned().catch(() => {});
       void client.close().catch(() => {});

@@ -1,8 +1,43 @@
-import { readdirSync } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { createReadStream, readdirSync } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { completionPath, localFilePath } from "./platform.js";
+
+export const MAX_TARGET_DIGEST_BYTES = 512 * 1024 * 1024;
+
+/**
+ * Stream a regular target file's SHA-256 hex digest without buffering the whole
+ * artifact into RAM. Returns `null` for absent paths, directories, or files
+ * exceeding `maxBytes`.
+ */
+export const computeTargetSha256 = async (
+  path: string | null | undefined,
+  options?: { readonly maxBytes?: number; readonly signal?: AbortSignal },
+): Promise<string | null> => {
+  if (!path) return null;
+  const maxBytes = options?.maxBytes ?? MAX_TARGET_DIGEST_BYTES;
+  try {
+    options?.signal?.throwIfAborted();
+    const info = await stat(path);
+    if (!info.isFile() || info.size > maxBytes) return null;
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(path, {
+      ...(options?.signal ? { signal: options.signal } : {}),
+    })) {
+      hash.update(chunk);
+    }
+    return hash.digest("hex");
+  } catch {
+    return null;
+  }
+};
+
+export const shortDigest = (
+  sha256: string | null | undefined,
+  length = 12,
+): string | null => (sha256 ? `${sha256.slice(0, length)}…` : null);
 
 export const TARGET_EXTENSIONS = [
   ".apk",

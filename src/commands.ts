@@ -570,6 +570,81 @@ const LOCAL_COMMANDS: readonly Command[] = [
     source: "builtin",
   },
   {
+    name: "mode",
+    aliases: ["policy"],
+    description:
+      "Switch or inspect execution mode & isolation policy (normal | plan [read-only] | sandbox [bwrap/docker])",
+    kind: "local",
+    argument: "optional",
+    usage: "/mode [normal|plan|sandbox [auto|bwrap|docker|podman]|status]",
+    requires: {},
+    paletteArgs: [
+      {
+        id: "normal",
+        badge: "MODE",
+        badgeKind: "local",
+        description: "Full unrestricted execution mode (default when no mode is selected)",
+        submitOnEnter: true,
+      },
+      {
+        id: "plan",
+        badge: "MODE",
+        badgeKind: "local",
+        description: "Read-only planning mode: inspect statically and draft plan before executing",
+        submitOnEnter: true,
+      },
+      {
+        id: "sandbox",
+        badge: "MODE",
+        badgeKind: "local",
+        description: "Fail-closed OS/container sandbox (network=none, hidden host home/secrets)",
+        submitOnEnter: true,
+      },
+      {
+        id: "status",
+        badge: "MODE",
+        badgeKind: "local",
+        description: "Inspect active execution mode, policy rules, and host OS sandbox backends",
+        submitOnEnter: true,
+      },
+    ],
+    source: "builtin",
+  },
+  {
+    name: "plan",
+    description:
+      "Enter read-only plan mode, inspect saved plan & digest, or approve execution (normal/sandbox)",
+    kind: "local",
+    argument: "optional",
+    usage: "/plan [show|approve [normal|sandbox]|clear|<goal>]",
+    requires: {},
+    paletteArgs: [
+      {
+        id: "show",
+        badge: "PLAN",
+        badgeKind: "local",
+        description: "Show current investigation/attack plan, SHA-256 digest & drift status",
+        submitOnEnter: true,
+      },
+      {
+        id: "approve",
+        badge: "PLAN",
+        badgeKind: "local",
+        usage: "[normal|sandbox]",
+        description: "Approve current plan digest and switch to normal or sandbox execution",
+        submitOnEnter: true,
+      },
+      {
+        id: "clear",
+        badge: "PLAN",
+        badgeKind: "local",
+        description: "Clear the saved session plan artifact",
+        submitOnEnter: true,
+      },
+    ],
+    source: "builtin",
+  },
+  {
     name: "recipe",
     description: "Run or inspect versioned analysis recipes with explicit entry/exit criteria and Evidence",
     kind: "local",
@@ -953,9 +1028,16 @@ const LOCAL_COMMANDS: readonly Command[] = [
   {
     name: "doctor",
     description:
-      "Verify REA providers, MCP catalog, env sources & model configuration",
+      "Verify REA providers, capabilities, MCP catalog, env sources & model configuration",
     kind: "local",
-    argument: "none",
+    argument: "optional",
+    usage: "/doctor [json]",
+    paletteArgs: [
+      {
+        id: "json",
+        description: "Print redacted capability and provider health report as JSON (omr-doctor/v1)",
+      },
+    ],
     requires: { rea: true },
     source: "builtin",
   },

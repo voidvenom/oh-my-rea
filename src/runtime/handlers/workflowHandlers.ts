@@ -140,6 +140,19 @@ export const registerWorkflowHandlers = (registry: CommandRegistry): void => {
     const sub = (parts[0] ?? "list").toLowerCase();
 
     if (["registry", "register", "verify", "activate", "deactivate", "remove", "run"].includes(sub)) {
+      if (sub !== "registry") {
+        const forgeDecision = ctx.runtime.policy.checkLocalTool(
+          sub === "run" ? `forge_${parts[1] ?? "tool"}` : "omr_forge",
+          { action: sub },
+          false,
+        );
+        if (!forgeDecision.allowed) {
+          const reason = forgeDecision.reason ?? "Forge action denied by active mode.";
+          ctx.recordPolicyDenied({ tool: "omr_forge", mode: forgeDecision.mode, code: forgeDecision.code ?? "policy_denied", reason });
+          ctx.output.fail(reason);
+          return;
+        }
+      }
       if (ctx.activeAbort) { ctx.output.fail(ctx.output.i18n.t("workflow.forgeBusy")); return; }
       const abort = new AbortController(); ctx.activeAbort = abort;
       try {
@@ -213,6 +226,13 @@ export const registerWorkflowHandlers = (registry: CommandRegistry): void => {
     }
 
     if (sub === "install" || sub === "init") {
+      const installDecision = ctx.runtime.policy.checkLocalTool("omr_forge", { action: "install" }, false);
+      if (!installDecision.allowed) {
+        const reason = installDecision.reason ?? "Forge install denied by active mode.";
+        ctx.recordPolicyDenied({ tool: "omr_forge", mode: installDecision.mode, code: installDecision.code ?? "policy_denied", reason });
+        ctx.output.fail(reason);
+        return;
+      }
       let scope: "project" | "user" = "project";
       const targets: string[] = [];
       for (const tok of parts.slice(1)) {
@@ -259,6 +279,13 @@ export const registerWorkflowHandlers = (registry: CommandRegistry): void => {
     }
 
     if (sub === "command" || sub === "cmd") {
+      const cmdDecision = ctx.runtime.policy.checkLocalTool("omr_forge", { action: "command" }, false);
+      if (!cmdDecision.allowed) {
+        const reason = cmdDecision.reason ?? "Forge command creation denied by active mode.";
+        ctx.recordPolicyDenied({ tool: "omr_forge", mode: cmdDecision.mode, code: cmdDecision.code ?? "policy_denied", reason });
+        ctx.output.fail(reason);
+        return;
+      }
       const cmdName = parts[1]?.trim() ?? "";
       const goal = parts.slice(2).join(" ").trim();
       if (!cmdName || !goal) {
@@ -453,6 +480,13 @@ export const registerWorkflowHandlers = (registry: CommandRegistry): void => {
         res.payload,
         compactJson(res.payload, 8_000),
       );
+      return;
+    }
+    const browserDecision = ctx.runtime.policy.checkBrowserTool("omr_browser", { action: sub });
+    if (!browserDecision.allowed) {
+      const reason = browserDecision.reason ?? `Browser action "${sub}" denied by ${browserDecision.mode} mode.`;
+      ctx.recordPolicyDenied({ tool: "omr_browser", mode: browserDecision.mode, code: browserDecision.code ?? "policy_denied", reason });
+      ctx.output.fail(reason);
       return;
     }
     if (sub === "close" || sub === "stop") {

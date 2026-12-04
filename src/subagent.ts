@@ -9,6 +9,7 @@ import {
 } from "./broker.js";
 import type { LocalizedMessage } from "./i18n/index.js";
 import type { ModelPort, ToolDefinition } from "./model.js";
+import type { ExecutionMode } from "./policy.js";
 import { DEFAULT_SUBAGENT_CONCURRENCY } from "./modelConfig.js";
 import { findOmrWorkflow } from "./prompts.js";
 import { asArray, asRecord, asString } from "./values.js";
@@ -26,6 +27,7 @@ const BLOCKED_SUBAGENT_TOOLS: ReadonlySet<string> = new Set([
   "open_bundle_resources",
   "reset_investigation",
   "omr_task",
+  "omr_ask_user",
 ]);
 
 const EVIDENCE_GLOBAL_RE = /\bev_[0-9a-f]{64}\b/g;
@@ -177,11 +179,24 @@ export const createReadOnlySubagentBroker = (
     onOutcome?: (outcome: BrokerOutcome) => void;
   },
 ): AgentBroker => {
+  const isPolicyAllowed = (
+    name: string,
+    args: Record<string, unknown>,
+  ): boolean => {
+    const candidate = parent as ReaBroker & {
+      isAllowedByPolicy?: (tool: string, toolArgs: Record<string, unknown>) => boolean;
+    };
+    return typeof candidate.isAllowedByPolicy === "function"
+      ? candidate.isAllowedByPolicy(name, args)
+      : true;
+  };
+
   const isAllowedTool = (
     name: string,
     args: Record<string, unknown>,
   ): boolean => {
     if (BLOCKED_SUBAGENT_TOOLS.has(name)) return false;
+    if (!isPolicyAllowed(name, args)) return false;
     if (name === "omr_run") return true;
     if (name === "rea_call") {
       const nested = asString(args["name"]);
@@ -201,7 +216,11 @@ export const createReadOnlySubagentBroker = (
     definitions: (context?: ToolSelectionContext): ToolDefinition[] =>
       parent
         .definitions(context)
-        .filter((def) => !BLOCKED_SUBAGENT_TOOLS.has(def.function.name)),
+        .filter(
+          (def) =>
+            !BLOCKED_SUBAGENT_TOOLS.has(def.function.name) &&
+            isPolicyAllowed(def.function.name, {}),
+        ),
     dispatch: async (
       name: string,
       args: Record<string, unknown>,
@@ -214,7 +233,7 @@ export const createReadOnlySubagentBroker = (
           name === "rea_call" ? asString(args["name"]) || name : name;
         return {
           tool: name,
-          text: `Subagent read-only boundary: tool "${effective}" mutates session or runtime state and is reserved for the primary agent. Report the required action and exact target/address back to the parent agent.`,
+          text: `Subagent read-only boundary: tool "${effective}" is outside active policy or mutates session/runtime state and is reserved for the primary agent. Report the required action and exact target/address back to the parent agent.`,
           isError: true,
           durationMs: 0,
           evidenceIds: [],
@@ -234,11 +253,13 @@ const subagentSystemPrompt = (options: {
   targetFormat: string | null;
   sessionDir: string;
   workflowSummary: string | null;
+  mode?: ExecutionMode | undefined;
 }): string =>
   `You are **OMR Subagent \`${options.id}\`** (role: **${options.role}**), an isolated, steerable reverse-engineering subagent working inside the OMR Subagent Mesh.
 - Target: ${options.target ?? "(unbound)"}${options.targetFormat ? ` (${options.targetFormat})` : ""}
+- Execution mode: ${options.mode ?? "normal"}${options.mode === "plan" ? " (strict read-only; scripts & execution tools disabled)" : options.mode === "sandbox" ? " (scripts execute inside OS sandbox with network=none)" : ""}
 - Session directory: ${options.sessionDir}
-${options.workflowSummary ? `- Assigned workflow lens: ${options.workflowSummary}\n` : ""}- Use read-only REA inspection tools (and \`omr_run\` if verifying a decoder/parser against \`read_bytes\` data) to answer ONLY your assigned sub-task with high precision.
+${options.workflowSummary ? `- Assigned workflow lens: ${options.workflowSummary}\n` : ""}- Use read-only REA inspection tools${options.mode === "plan" ? "" : " (and `omr_run` if verifying a decoder/parser against `read_bytes` data)"} to answer ONLY your assigned sub-task with high precision.
 - Session-mutating tools (\`open_binary\`, \`close_binary\`, \`omr_task\`) are disabled inside subagents; inspect the already-open session or pass explicit \`path\`/\`input_path\` to target-free tools.
 - If a \`[SUPERVISOR COURSE-CORRECTION / STEERING DIRECTIVE]\` arrives mid-investigation, immediately pivot your analysis to honor the supervisor's correction without repeating discarded work.
 - Cite full 64-hex \`[ev_<id>]\` identifiers inline beside every observed address, symbol, string, or byte sequence, and distinguish Observed facts from Inferred conclusions and Unresolved gaps.
@@ -360,6 +381,7 @@ export class SubagentRunner {
       readonly getTarget: () => string | null;
       readonly getTargetFormat: () => string | null;
       readonly getSessionDir: () => string;
+      readonly getMode?: (() => ExecutionMode) | undefined;
       readonly maxSteps?: number;
       readonly concurrency?: number;
       readonly getBinding?: (() => SessionBinding) | undefined;
@@ -680,6 +702,7 @@ export class SubagentRunner {
                 targetFormat,
                 sessionDir,
                 workflowSummary: wf ? `/${wf.id} — ${wf.summary}` : null,
+                mode: this.deps.getMode?.(),
               }),
             toolContext: () => ({ targetPath: target, targetFormat }),
             ...(this.deps.progressEpoch ? { progressEpoch: this.deps.progressEpoch } : {}),

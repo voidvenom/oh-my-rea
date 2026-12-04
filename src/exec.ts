@@ -6,6 +6,11 @@ import { envValue, invalidWindowsFilename } from "./platform.js";
 import { replaceFileSync } from "./platformFs.js";
 import { interpreterFor, supportsNetworkNamespace } from "./scriptPlatform.js";
 import {
+  runInSandbox,
+  type SandboxBackendId,
+  type SandboxBackendPreference,
+} from "./sandbox.js";
+import {
   lstatSync,
   mkdirSync,
   createReadStream,
@@ -49,6 +54,15 @@ export interface RunRequest {
   /** Allow host networking. Default `false`: the script runs in an empty network namespace when available. */
   readonly network?: boolean | undefined;
   readonly signal?: AbortSignal | undefined;
+  /** When enabled, execute strictly inside a fail-closed OS/container sandbox. */
+  readonly sandbox?:
+    | {
+        readonly enabled: true;
+        readonly sessionDir: string;
+        readonly backend?: SandboxBackendPreference | undefined;
+        readonly targetPath?: string | null | undefined;
+      }
+    | undefined;
 }
 
 export interface RunOutcome {
@@ -62,6 +76,7 @@ export interface RunOutcome {
   readonly aborted: boolean;
   readonly durationMs: number;
   readonly networkIsolation: NetworkIsolation;
+  readonly sandboxBackend?: SandboxBackendId | undefined;
   readonly stdout: string;
   readonly stderr: string;
   readonly droppedBytes: number;
@@ -325,6 +340,62 @@ export const runSessionScript = async (
   );
   const args = (request.args ?? []).map(String);
   const wantNetwork = request.network === true;
+
+  let sha256: string;
+  try {
+    const digest = createHash("sha256");
+    for await (const chunk of createReadStream(resolved, { signal: request.signal })) digest.update(chunk);
+    sha256 = digest.digest("hex");
+  } catch {
+    return { ok: false, error: `Unable to read script: ${request.script}` };
+  }
+
+  if (request.sandbox?.enabled) {
+    if (wantNetwork) {
+      return {
+        ok: false,
+        error: "Sandbox mode forbids host network access (`network: true` denied).",
+      };
+    }
+    const relPath = relative(realpathSync(request.scriptsDir), resolved);
+    const sboxTimeout = Number.isFinite(timeoutSec)
+      ? Math.min(300, Math.max(1, Math.round(timeoutSec)))
+      : 60;
+    const sboxOutcome = await runInSandbox({
+      sessionDir: request.sandbox.sessionDir,
+      argv: [interpreter.command, ...interpreter.leadingArgs, `/scripts/${relPath.replace(/\\/g, "/")}`, ...args],
+      scriptsDir: request.scriptsDir,
+      scriptRelPath: relPath,
+      targetPath: request.sandbox.targetPath,
+      stdin: request.stdin,
+      timeoutSec: sboxTimeout,
+      backend: request.sandbox.backend,
+      env: request.env ?? process.env,
+      signal: request.signal,
+    });
+    if ("error" in sboxOutcome) return sboxOutcome;
+    const base = {
+      ok: sboxOutcome.ok,
+      script: resolved,
+      interpreter: interpreter.command,
+      sha256,
+      exitCode: sboxOutcome.exitCode,
+      signal: sboxOutcome.signal,
+      timedOut: sboxOutcome.timedOut,
+      aborted: sboxOutcome.aborted,
+      durationMs: sboxOutcome.durationMs,
+      networkIsolation: "isolated" as const,
+      sandboxBackend: sboxOutcome.backend,
+      stdout: sboxOutcome.stdout,
+      stderr: sboxOutcome.stderr,
+      droppedBytes: sboxOutcome.droppedBytes,
+    };
+    return {
+      ...base,
+      recordPath: writeRunRecord(request.scriptsDir, base, args),
+    };
+  }
+
   const canIsolate = !wantNetwork && await networkIsolationAvailable();
   request.signal?.throwIfAborted();
   const networkIsolation: NetworkIsolation = wantNetwork
@@ -341,15 +412,6 @@ export const runSessionScript = async (
   ];
   const [command, ...commandArgs] =
     !wantNetwork && canIsolate ? ["unshare", "-rn", "--", ...inner] : inner;
-
-  let sha256: string;
-  try {
-    const digest = createHash("sha256");
-    for await (const chunk of createReadStream(resolved, { signal: request.signal })) digest.update(chunk);
-    sha256 = digest.digest("hex");
-  } catch {
-    return { ok: false, error: `Unable to read script: ${request.script}` };
-  }
 
   const started = performance.now();
   const stdout = new BoundedCapture();
@@ -431,8 +493,9 @@ export const renderRunOutcome = (outcome: RunOutcome): string => {
       : outcome.exitCode === 0
         ? "exit 0"
         : `exit ${String(outcome.exitCode ?? outcome.signal ?? "unknown")}`;
-  const network =
-    outcome.networkIsolation === "isolated"
+  const network = outcome.sandboxBackend
+    ? `isolation: OS sandbox (${outcome.sandboxBackend}; network=none, host_home=hidden)`
+    : outcome.networkIsolation === "isolated"
       ? "network: isolated (empty namespace; loopback is down)"
       : outcome.networkIsolation === "host"
         ? "network: host"

@@ -1,5 +1,11 @@
 #!/usr/bin/env node
-import { LanguageArgumentError, MissingArgumentError, parseArgs, type LaunchOptions } from "./args.js";
+import {
+  InvalidModeArgumentError,
+  LanguageArgumentError,
+  MissingArgumentError,
+  parseArgs,
+  type LaunchOptions,
+} from "./args.js";
 import { beginEarlyInput, releaseEarlyInput } from "./earlyInput.js";
 import { resolveReaEnv } from "./env.js";
 import { I18n } from "./i18n/index.js";
@@ -16,6 +22,7 @@ const main = async (): Promise<number> => {
     await i18n.initialize(undefined, process.env, process.argv.includes("--json"));
     const message = error instanceof LanguageArgumentError ? t("language.argument")
       : error instanceof MissingArgumentError ? t("common.argument", { flag: error.flag })
+      : error instanceof InvalidModeArgumentError ? error.message
       : error instanceof Error ? error.message : String(error);
     process.stderr.write(`${t("common.error", { message })}\n`);
     return 2;

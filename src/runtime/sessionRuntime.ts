@@ -15,12 +15,16 @@ import { BudgetModelClient, UsageLedger } from "../usage.js";
 import type { ModelPort } from "../model.js";
 import { TaskStateStore } from "../taskState.js";
 import { coverageTool, forgeManagementTool, recipeTool, taskStateTool, type LocalTool } from "../localTools.js";
+import { askUserTool, type AskUserHandler } from "../askUser.js";
 import { ForgeRegistry } from "../forge.js";
 import { RecipeEngine } from "../recipes.js";
 import { ProgressTracker } from "../progress.js";
 import { CoverageService } from "../coverage.js";
 import { ContextArchive, contextArchiveTool } from "../contextArchive.js";
 import { InvestigationState, investigationTool } from "../investigation.js";
+import { PlanStore, planTool } from "../plan.js";
+import { SessionPolicy, type ExecutionMode } from "../policy.js";
+import { sandboxExecTool, type SandboxBackendPreference } from "../sandbox.js";
 import { SessionScriptRuns } from "../scriptRuns.js";
 
 export interface SessionBinding {
@@ -50,7 +54,10 @@ export class SessionRuntime {
   readonly task: TaskStateStore;
   readonly archive: ContextArchive;
   readonly investigation: InvestigationState;
+  readonly policy: SessionPolicy;
+  readonly plan: PlanStore;
   private targetSelector: ((path: string, signal?: AbortSignal) => Promise<void>) | null = null;
+  private readonly askUserHandler: AskUserHandler;
   readonly forge: ForgeRegistry;
   readonly recipes: RecipeEngine;
   readonly coverage: CoverageService;
@@ -62,6 +69,7 @@ export class SessionRuntime {
   rea: ReaPort | null = null;
   broker: ReaBroker | null = null;
   evidenceOrigin: EvidenceOrigin | null = null;
+  targetSha256: string | null = null;
   private targetEpoch = 1;
   private selectedTarget: string | null;
   private exporting: Promise<void> | null = null;
@@ -70,18 +78,55 @@ export class SessionRuntime {
   private hasConnected = false;
   private readonly models = new WeakMap<ModelPort, Map<string, BudgetModelClient>>();
 
-  constructor(readonly session: SessionInfo, env: NodeJS.ProcessEnv, createWorkers: (runtime: SessionRuntime) => SubagentRunner, target = session.target, cwd = process.cwd()) {
+  constructor(
+    readonly session: SessionInfo,
+    private readonly env: NodeJS.ProcessEnv,
+    createWorkers: (runtime: SessionRuntime) => SubagentRunner,
+    target = session.target,
+    cwd = process.cwd(),
+    initial?: {
+      readonly mode?: ExecutionMode | undefined;
+      readonly sandboxBackend?: SandboxBackendPreference | undefined;
+      readonly targetSha256?: string | null | undefined;
+      readonly askUser?: AskUserHandler | undefined;
+    },
+  ) {
     this.selectedTarget = target;
+    this.targetSha256 = initial?.targetSha256 ?? null;
+    this.askUserHandler =
+      initial?.askUser ??
+      (async () => ({
+        status: "unavailable",
+        reason: "No interactive handler configured.",
+        answers: [],
+        durationMs: 0,
+      }));
+    this.policy = new SessionPolicy(initial?.mode ?? "normal", initial?.sandboxBackend ?? "auto");
     this.events = new ExecutionStore(session.id, session.dir);
+    this.plan = new PlanStore(session.dir, this.events);
     this.progress = new ProgressTracker(session.id, this.events);
     this.usage = new UsageLedger(session.dir, this.events);
     this.task = new TaskStateStore(session.dir, this.events);
     this.archive = new ContextArchive(session.dir, session.id);
     this.investigation = new InvestigationState({directory: session.dir, sessionId: session.id, cwd, signal: this.lifecycle.signal, rea: () => this.rea, target: () => this.target,
       selectTarget: (path, signal) => this.targetSelector ? this.targetSelector(path, signal) : this.targetAccess.run("write", async () => {this.setTarget(path);}, signal)});
-    this.forge = new ForgeRegistry(session.dir, session.id, this.events, name => {
-      if (this.rea?.find(name)) throw new Error(`Forge tool name collision with REA: ${name}`);
-    });
+    this.forge = new ForgeRegistry(
+      session.dir,
+      session.id,
+      this.events,
+      (name) => {
+        if (this.rea?.find(name)) throw new Error(`Forge tool name collision with REA: ${name}`);
+      },
+      () =>
+        this.policy.mode === "sandbox"
+          ? {
+              enabled: true,
+              sessionDir: this.session.dir,
+              backend: this.policy.sandboxPreference,
+              targetPath: this.selectedTarget,
+            }
+          : undefined,
+    );
     this.browser = new BrowserManager(session.dir, env, {
       invoke: (tool, args, readOnly, work, signal) => this.events.invoke({backend: "browser", tool, args, readOnly, binding: this.binding}, async () => {
         const result = await work();
@@ -113,10 +158,33 @@ export class SessionRuntime {
   }
 
   setTargetSelector(select: (path: string, signal?: AbortSignal) => Promise<void>): void {this.targetSelector = select;}
-  localTools(): readonly LocalTool[] { return [taskStateTool(this.task), contextArchiveTool(this.archive), investigationTool(this.investigation), forgeManagementTool(this.forge), recipeTool(this.recipes), coverageTool(this.coverage), ...this.forge.tools()]; }
+  localTools(): readonly LocalTool[] {
+    return [
+      taskStateTool(this.task),
+      askUserTool(this.askUserHandler, this.events),
+      planTool(this.plan, () => ({ target: this.target, targetSha256: this.targetSha256 })),
+      sandboxExecTool({
+        sessionDir: () => this.session.dir,
+        currentTarget: () => this.target,
+        scriptsDir: () => this.session.scriptsDir,
+        env: this.env,
+        sandboxBackend: () => this.policy.sandboxPreference,
+        checkAllowed: () => this.policy.checkLocalTool("omr_sandbox_exec", {}, false),
+      }),
+      contextArchiveTool(this.archive),
+      investigationTool(this.investigation),
+      forgeManagementTool(this.forge),
+      recipeTool(this.recipes),
+      coverageTool(this.coverage),
+      ...this.forge.tools(),
+    ];
+  }
   get target(): string | null { return this.selectedTarget; }
   setTarget(target: string | null): void {
-    if (target !== this.selectedTarget) this.targetEpoch += 1;
+    if (target !== this.selectedTarget) {
+      this.targetEpoch += 1;
+      this.targetSha256 = null;
+    }
     this.selectedTarget = target;
   }
 
@@ -152,6 +220,9 @@ export class SessionRuntime {
         const firstBinding = name === "open_binary" && !this.selectionEstablished && args["path"] === this.target;
         if (mutations.has(name) && !firstBinding) this.targetEpoch += 1;
         const result = await this.events.invoke({backend: "rea", tool: name, args, readOnly: raw.find(name)?.readOnly === true, binding: this.binding}, () => {this.investigation.beforeNative(name);return raw.call(name, args, { ...options, catalogRevision });}, options?.signal);
+        if (!result.isError && name === "binary_session") {
+          this.policy.ingestToolAvailability(result.payload);
+        }
         if (!result.isError) {
           if (name === "open_binary" || name === "open_bundle_resources") {
             this.setTarget(asString(args["path"]) || null); this.selectionEstablished = true;

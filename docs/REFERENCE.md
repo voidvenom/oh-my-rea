@@ -73,6 +73,8 @@ omr --json /status                       # versioned JSONL events (omr-events/v1
 omr --no-model                           # deterministic commands only
 omr --model <id>                         # override configured model id
 omr --profile <name>                     # pre-warm cyber/RE profile (recon|malware|vuln|crypto|frida|android|firmware|web)
+omr --mode <normal|plan|sandbox>         # execution mode (default normal: unrestricted; plan: read-only; sandbox: isolated OS/container)
+omr --sandbox-backend <auto|bwrap|docker|podman> # select OS isolation backend for sandbox mode
 omr --resume                             # restore the last session; continue an interrupted turn automatically
 omr --dashboard target.apk               # serve live session dashboard on 127.0.0.1
 ```
@@ -108,13 +110,15 @@ Update checks use `omr-update.json` in the config directory: `$XDG_CONFIG_HOME/r
 | `/audit [scope]`                                                                                                   | workflow | audit open residual unknowns against retained Evidence                                                   |
 | `/compare <left> <right>`                                                                                          | workflow | compare two application versions via inventory & dossiers                                                |
 | `/find <query>`                                                                                                    | local    | zero-token search (APK classes, binary strings & procedures)                                             |
-| `/status`                                                                                                          | local    | target, providers, Evidence/Unknown counts, tokens & journal                                             |
+| `/status`                                                                                                          | local    | target, SHA-256 digest, providers, execution mode/plan, Evidence/Unknown counts, tokens & journal        |
+| `/mode [normal\|plan\|sandbox [auto\|bwrap\|docker\|podman]\|status]`                                                | local    | switch or inspect execution mode (`normal` default, `plan` read-only, `sandbox` OS-isolated) (`/policy`) |
+| `/plan [goal\|show\|approve [normal\|sandbox]\|clear]`                                                               | local    | draft an evidence-backed strategy plan in read-only `plan` mode, inspect it, or approve into execution    |
 | `/evidence [ev_id]`                                                                                                | local    | retained Evidence summary or single record (supports unambiguous prefix)                                 |
 | `/unknowns`                                                                                                        | local    | residual Unknown ledger                                                                                  |
 | `/report [view\|export [path]\|json [path]]`                                                                       | local    | view or export cumulative forensic session report (standalone Markdown or JSON dossier)                  |
 | `/export [path]`                                                                                                   | local    | export canonical Evidence bundle JSON                                                                    |
 | `/journal`                                                                                                         | local    | formatted tail of `journal.jsonl`                                                                        |
-| `/doctor`                                                                                                          | local    | REA providers, MCP catalog size, env sources & model config                                              |
+| `/doctor [json]`                                                                                                   | local    | target digest, REA providers, OS isolation backends & redacted JSON (`omr-doctor/v1`)                  |
 | `/model [--save] [provider:]model`                                                                                 | local    | open interactive Model & Provider Matrix (`Alt+M`) or switch active model                                |
 | `/effort [--save] [level]`                                                                                         | local    | open interactive Thinking Effort bar (`Alt+E`) or set `auto\|off\|minimal\|low\|medium\|high\|xhigh`     |
 | `/providers [id]`                                                                                                  | local    | browse all 33+ cloud, router, local & custom LLM providers                                               |
@@ -192,8 +196,11 @@ Exposing all ~246 REA schemas per step would cost ~271 KB of context, so `omr` s
   - **Supervisor Course-Correction (`action: "steer"` / `/steer <id> <directive>`)**: Inject corrective instructions mid-flight into a running subagent (at the next clean step boundary) or resume a completed subagent's stateful conversation history to fix a flawed assumption.
 - `omr_run { script, code?, args?, stdin?, wait_s?, network? }` launches a script from the session `scripts/` directory (`.py`, `.sh`, `.mjs`/`.cjs`, `.yar`/`.yara`). `omr_run { run_id, wait_s? }` reads that run. When a wait elapses, the tool returns bounded stdout and stderr collected so far and the `run_id` while the process continues. `wait_s` defaults to 30 seconds and `0` polls immediately. Legacy `timeout_s` is accepted as a wait window. The child uses a scrubbed environment and, by default, an empty network namespace (`unshare -rn`, reported as `NOT isolated` when unavailable). `network: true` opts into the host network. `omr_run { run_id, action: "cancel" }` deliberately stops a run. Session shutdown or the operator's `OMR_RUN_MAX_TIMEOUT_SEC` can also end the process. Finished runs record the script SHA-256, exit code and output preview under `scripts/.runs/`.
 - Forge manifest `timeoutSec` and recipe `analysis_timeout_ms` / `max_heap_mb` can be set by operators through `/forge` and `/recipe`. The corresponding model tools use the operation defaults. Recipe `observation_ms` and `min_network_requests` still describe the capture window and acceptance criterion.
-- `omr_view_image { path, focus? }` — autonomously load a local image file (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`), remote `http(s)://` image URL, or `data:image/` URI into the vision context with forensic metadata (SHA-256, dimensions, entropy, strings).
-- `omr_screenshot { source?, target?, focus? }` — autonomously capture and inspect a screenshot (`binary` 2D RGB byte-class & entropy heatmap, `adb` Android screen, `browser` page, `desktop`, `region`, or `window`) and attach the image to the next model step.
+- `omr_view_image { path, focus? }` — autonomously load a local image file (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`), remote `http(s)://` image URL, or `data:image/` URI into the vision context with forensic metadata (SHA-256, dimensions, entropy, strings). Remote `http(s)://` loading is blocked in `plan` and `sandbox` modes.
+- `omr_screenshot { source?, target?, focus? }` — autonomously capture and inspect a screenshot (`binary` 2D RGB byte-class & entropy heatmap, `adb` Android screen, `browser` page, `desktop`, `region`, or `window`) and attach the image to the next model step. In `plan` and `sandbox` modes, only `binary` is permitted.
+- `omr_plan { action, goal?, approach?, recommended_mode?, evidence_refs?, steps?, risks_and_allowances?, stop_criteria? }` — read or persist the durable session strategy (`plan.json` and `plan.md`) with canonical `plan_sha256`. Allowed during read-only `plan` mode; editing `plan` resets approval until `/plan approve [normal|sandbox]` runs.
+- `omr_sandbox_exec { command? | argv? | run_target? | target_args? | script? | stdin? | timeout_s? | strace? | backend? }` — run an untrusted binary, shell command, or script inside the verified OS/container sandbox (`bwrap`, `docker`, or `podman`) with `--network=none`, `--cap-drop ALL`, scrubbed environment, hidden host `$HOME`, read-only `/target/<basename>`, and writable `/work` (`sandbox-work/`). Fails closed when no isolation backend passes self-test.
+- `omr_ask_user { title?, context?, questions }` — ask the operator 1–6 structured choice or free-text questions interactively (`normal`, `plan`, and `sandbox` modes; blocked in child subagents). Supports single/multi-select options with `recommended: true` (`★ Recommended`), automatically provides an editable **"Other"** input box on choice questions (`allow_custom: true` by default), supports multi-question tabbing (`Tab`/`Shift+Tab`), works in TUI modals (`↑/↓`, `1-8`, `Space`, `Enter`, `Esc`), `--plain` numbered REPL (`0` or free text, bare `Enter` for recommended), SDK (`onAskUser`), and fails safe with `status: "unavailable"` in non-interactive `--json`/batch runs. The same prompt UI also serves MCP `elicitation/create` (`form` mode) requests from connected REA servers.
 
 Tool outputs are capped at 80,000 characters, and multi-turn histories automatically compact older oversized tool outputs into Evidence-preserving stubs (keeping all `ev_…` and `unk_…` identifiers intact while full records remain accessible via `get_evidence_bundle` and `export_evidence_bundle`).
 
@@ -375,6 +382,9 @@ try {
 ```
 
 `command('/state get')`, `snapshot()`, `cancel()` ve `run(..., {signal})` desteklenir.
+`onAskUser` geri çağrımı (`AskUserHandler`), `omr_ask_user` ve MCP `elicitation/create`
+(`form` modu) isteklerini programatik olarak yanıtlar; verilmezse etkileşimli olmayan
+durumda güvenle `status: "unavailable"` / `{ action: "decline" }` döner.
 Model gerektirmeyen kullanım için `noModel: true` verilebilir. `createRuntime({resume: id})`
 yeni continuation açar; canlı SDK'da `/fork` ve `/resume` aynı CLI sözleşmesini kullanır.
 Aktif session kendisine resume edilmez. `commandResult` komutun structured payload'ıdır.
@@ -440,12 +450,33 @@ MCP backend'ine bağlanır; genel multi-server MCP host değildir. Ek provider'l
 `ReaPort` adapter seam'iyle bağlanabilir; gerçek ikinci backend gereksinimi ve ölçülmüş
 fayda olmadan learned router veya genel MCP host karmaşıklığı eklenmemiştir.
 
+## Execution modes, plan workflow, and OS sandbox isolation
+
+When no mode is specified (`--mode` omitted), sessions start in **`normal`** mode (preserving unrestricted host defaults, direct tools, dynamic REA tools, scripts, and network access).
+
+- **`normal` (`--mode normal`, `/mode normal`)**: Unrestricted default behavior. `omr_sandbox_exec` is still available on demand when the user wants OS isolation for a specific binary/command.
+- **`plan` (`--mode plan`, `/mode plan`, `/plan <goal>`)**: Read-only strategy mode. Blocks mutating local tools, `!`/`!!` host shell, `omr_run`, `omr_sandbox_exec`, `omr_forge` writes/execution, `/recipe run`, non-status `/browser` operations, `http(s)://` image fetches, desktop/device screenshots, and dynamic/mutating/network REA tools across direct dispatch, `rea_call`, `/call`, and subagents. Static REA tools inspect artifacts and cite Evidence IDs (`ev_...`) while drafting `<session>/plan.json` and `<session>/plan.md` via `omr_plan`. Approval (`/plan approve [normal|sandbox]`) pins canonical `plan_sha256` and `target_sha256` (automatically invalidated if `plan.json` or the bound target file bytes change). Note: the existing `/sandbox [focus]` workflow command remains unchanged; use `/mode sandbox` or `--mode sandbox` to enter isolation mode.
+- **`sandbox` (`--mode sandbox`, `/mode sandbox [auto|bwrap|docker|podman]`)**: Real OS/container isolation (`bwrap` namespace/tmpfs root, `docker`, or `podman`) with fail-closed admission:
+  - In `sandbox` mode, `omr_sandbox_exec`, `omr_run`, `!`/`!!` shell, and active `forge_*` tools run inside the OS/container backend (`network=none`, `--cap-drop ALL`, `--unshare-all` / `--read-only`, hidden host `$HOME` & credentials, `/target/<basename>` read-only mount, writable `<session>/sandbox-work` mounted at `/work` with created/modified SHA-256 tracking).
+  - If `OMR_SANDBOX_DISABLE=1` or no backend passes runtime self-test, execution fails closed instead of falling back to an unsandboxed host process.
+  - **Isolation boundary**: Static REA inspection/decompilation (`open_binary`, `binary_session`, decompile/search/xrefs, read-only metadata) runs in the host REA MCP process so Ghidra/native analyzers stay available, while host-side dynamic/device/browser/network REA tools (`capture_*`, `start_*`, `observe_*`, `instrument_with_frida`, `gdb_console`, ADB/browser actions) and `omr_run { network: true }` are blocked in `sandbox` mode in favor of `omr_sandbox_exec`.
+
+Sandbox environment variables and telemetry:
+
+- `OMR_SANDBOX_BACKEND`: Default backend preference (`auto` | `bwrap` | `docker` | `podman`; `--sandbox-backend` overrides). `auto` prefers `bwrap`, then `docker`, then `podman`.
+- `OMR_SANDBOX_IMAGE`: Container image used when the active backend is `docker` or `podman` (defaults to the first local `omr-sandbox:*`, `debian:*`, `ubuntu:*`, `python:*`, `alpine:*`, or `node:*` image).
+- `OMR_SANDBOX_DISABLE=1`: Forces all sandbox probes unavailable so fail-closed guarantees can be verified deterministically without host fallback.
+- `target_sha256`, `mode`, and `policy` (`read_only`, `network`, `isolation_backend`, `isolation_active`, `sandbox_preference`, `sandbox_reason`) are emitted in JSONL `session.start`, `/status`, `/doctor json` (`omr-doctor/v1` also reports `isolation` and `binding.target_sha256`), the web `/dashboard` snapshot, and the TUI HUD.
+
 ## Session layout
 
 ```
 ~/.rea/sessions/<timestamp>-<slug>/
   session.json          strict agent-session/v1 descriptor (read by rea session-status)
-  omr.json              omr metadata (version, target, model, paths)
+  omr.json              omr metadata (version, target, target_sha256, bound_provider, mode, sandbox_backend, model, paths)
+  plan.json             structured /plan state, canonical plan_sha256, and approval target digest
+  plan.md               human-readable Markdown rendering of the active strategy plan
+  sandbox-work/         writable /work scratch directory mounted into OS/container sandboxes
   subagents.json        live Subagent Mesh DAG & step-by-step telemetry snapshot
   journal.jsonl         S1 journal written by REA (tool.call / tool.result / checkpoints)
   execution.jsonl       fsynced OMR invocation, model and canonical conversation trace

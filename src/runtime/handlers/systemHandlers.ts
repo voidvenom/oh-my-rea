@@ -19,13 +19,9 @@ import {
   splitProviderModelSpec,
 } from "../../modelConfig.js";
 import { findProfile, renderProfileList } from "../../profiles.js";
-import {
-  compactJson,
-  normalized,
-  renderClassMatches,
-  renderProviders,
-  renderStringMatches,
-} from "../../render.js";
+import { compactJson, normalized, renderClassMatches, renderStringMatches } from "../../render.js";
+import { buildDoctorReport, renderDoctorReport } from "../../doctor.js";
+import { probeSandboxBackends } from "../../sandbox.js";
 import {
   PROJECT_INSTRUCTIONS_LIMIT,
   readInstructionFile,
@@ -34,7 +30,6 @@ import {
   writeOperatorDirective,
 } from "../../session.js";
 import { resolveTargetPath } from "../../target.js";
-import { formatReaIdentity } from "../../setup.js";
 import { buildClipboardImageAttachment } from "../../clipboard.js";
 import type { BinaryFlowMode } from "../../tui.js";
 import { asRecord, asString } from "../../values.js";
@@ -491,39 +486,42 @@ export const registerSystemHandlers = (registry: CommandRegistry): void => {
     );
   });
 
-  registry.register("doctor", async (ctx) => {
-    const { t } = ctx.output.i18n;
-    const [result, browserSnap] = await Promise.all([
+  registry.register("doctor", async (ctx, rest) => {
+    const arg = rest.trim().toLowerCase();
+    if (arg && arg !== "json") {
+      ctx.output.fail(ctx.output.i18n.t("doctor.usage"));
+      return;
+    }
+    const [result, browserSnap, sandboxProbe] = await Promise.all([
       ctx.reaCall("binary_session", { detail: "complete" }),
       ctx.browserManager.status(),
+      probeSandboxBackends(ctx.runtime.policy.sandboxPreference, ctx.env),
     ]);
     if (result.problem) {
       ctx.output.fail(result.problem);
       return;
     }
-    const installedBrowsers = browserSnap.installed
-      .filter((b) => b.binary)
-      .map((b) => b.id)
-      .join(", ");
-    const camoLabel = browserSnap.camofox.reachable
-      ? t("doctor.camoOnline", { url: browserSnap.camofox.baseUrl })
-      : t("doctor.camoOffline", { state: browserSnap.camofox.containerState });
-    const torLabel = browserSnap.tor.available
-      ? t("doctor.torOnline", { url: browserSnap.tor.proxyUrl })
-      : t("doctor.torStandby");
-    const modelInfo = ctx.modelController.modelInfo;
-    const modelError = ctx.modelController.modelError;
-    const reaInfo = ctx.rea ? formatReaIdentity(ctx.rea, t) : null;
-    const lines = [
-      `omr ${VERSION} · ${t("doctor.backend", { tools: ctx.rea?.tools().length ?? 0, browserTools: ctx.browserManager.tools().length })}`,
-      ...(reaInfo ? [`REA  ${reaInfo}`] : []),
-      renderProviders(result.payload, ctx.output.i18n),
-      `${t("doctor.browser")} ${camoLabel} · ${t("doctor.local")} [${installedBrowsers || t("hud.none")}] · ${torLabel}`,
-      `${t("status.environment")}  ${ctx.sources.length > 0 ? ctx.sources.join(", ") : t("doctor.shellOnly")}`,
-      `${t("hud.model")}  ${ctx.opts.noModel ? t("status.noModel") : ctx.modelId}${modelInfo ? ` · ${modelInfo.config.baseUrl} · ${t("doctor.key")} ${modelInfo.keySource}` : ""}`,
-      `${t("doctor.config")}  ${modelInfo?.file ?? modelConfigPath(ctx.env)}${modelError ? ` (${modelError})` : ""}`,
-    ];
-    ctx.output.commandResult("doctor", result.payload, lines.join("\n"));
+    const report = buildDoctorReport({
+      binarySessionPayload: result.payload,
+      rea: ctx.rea,
+      browserStatus: browserSnap,
+      browserToolCount: ctx.browserManager.tools().length,
+      envSources: ctx.sources,
+      noModel: ctx.opts.noModel,
+      modelId: ctx.modelId,
+      modelInfo: ctx.modelController.modelInfo,
+      modelError: ctx.modelController.modelError,
+      configPath: modelConfigPath(ctx.env),
+      currentTarget: ctx.currentTarget,
+      targetSha256: ctx.runtime.targetSha256,
+      mode: ctx.runtime.policy.mode,
+      sandboxProbe,
+    });
+    if (arg === "json") {
+      ctx.output.commandResult("doctor", report, JSON.stringify(report, null, 2));
+      return;
+    }
+    ctx.output.commandResult("doctor", report, renderDoctorReport(report, ctx.output.i18n));
   });
 
   registry.register("model", async (ctx, rest) => {
@@ -1388,6 +1386,18 @@ export const registerSystemHandlers = (registry: CommandRegistry): void => {
       cursor += 1;
     }
     const inlinePrompt = tokens.slice(cursor).join(" ").trim();
+    const shotDecision = ctx.runtime.policy.checkScreenshot(mode);
+    if (!shotDecision.allowed) {
+      const reason = shotDecision.reason ?? `Screenshot mode "${mode}" is blocked by active policy.`;
+      ctx.recordPolicyDenied({
+        tool: "omr_screenshot",
+        mode: shotDecision.mode,
+        code: shotDecision.code ?? "policy_denied",
+        reason,
+      });
+      ctx.output.fail(reason);
+      return;
+    }
 
     ctx.output.ui?.setBusy((t) => t("commandResult.screenshot", { mode }));
     let shot;
