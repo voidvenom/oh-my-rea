@@ -21,6 +21,7 @@ import {
   type ToolSelectionContext,
 } from "./broker.js";
 import { asRecord } from "./values.js";
+import { extractTextToolCalls } from "./textToolCalls.js";
 import {
   COMPACTION_RECOVERY_BAND,
   DEFAULT_COMPACTION_SETTINGS,
@@ -1109,6 +1110,7 @@ export class Agent {
       events.onAssistantStart?.();
       let streamed: {
         content: string;
+        reasoning: string;
         toolCalls: ChatToolCall[];
         reasoningContent: string | null;
         thinkingBlocks: StreamResult["thinkingBlocks"];
@@ -1223,6 +1225,7 @@ export class Agent {
         }
         streamed = {
           content: result.content,
+          reasoning: result.reasoning ?? "",
           toolCalls: result.toolCalls,
           reasoningContent: result.reasoningContent ?? null,
           thinkingBlocks: result.thinkingBlocks ?? [],
@@ -1270,6 +1273,28 @@ export class Agent {
         throw error;
       }
 
+      // A model that writes its tool call as text (DeepSeek DSML, legacy markers, <tool_call>) instead of through the
+      // function-calling interface would otherwise end the turn here as if it had answered.
+      if (streamed.toolCalls.length === 0 && (finishReason === "stop" || finishReason === null) && tools.length > 0 && !signal?.aborted) {
+        const known = new Set(tools.map((t) => t.function.name));
+        const prefix = `call_text_${step}`;
+        const fromContent = extractTextToolCalls(streamed.content, known, prefix, { requireTrailing: true });
+        const fromReasoning = !fromContent && !streamed.content.trim()
+          ? extractTextToolCalls(streamed.reasoningContent ?? streamed.reasoning, known, prefix, { requireTrailing: false })
+          : null;
+        const found = fromContent ?? fromReasoning;
+        if (found) {
+          streamed = {
+            ...streamed,
+            toolCalls: found.calls,
+            content: fromContent ? found.remaining : streamed.content,
+            reasoningContent: fromReasoning && streamed.reasoningContent !== null ? (found.remaining || null) : streamed.reasoningContent,
+          };
+          finishReason = "tool_calls";
+          await this.options.trace?.("model.text_tool_calls", { step, source: fromContent ? "content" : "reasoning", format: found.format, count: found.calls.length, names: found.calls.map((c) => c.function.name) });
+        }
+      }
+
       const assistant: ChatMessage = {
         role: "assistant",
         content: streamed.content.trim() ? streamed.content : null,
@@ -1303,19 +1328,26 @@ export class Agent {
       // but never persist an unmatched protocol call or dispatch a partial side effect.
       const emptyToolTurn = finishReason === "tool_calls" && streamed.toolCalls.length === 0;
       const truncated = finishReason === "length";
-      if ((emptyToolTurn || truncated) && turnRecoveries < MAX_TURN_RECOVERIES && step < stepBudget && !signal?.aborted) {
+      const emptyFinal = streamed.toolCalls.length === 0 && streamed.content.trim().length === 0 && (finishReason === "stop" || finishReason === null);
+      if (emptyFinal && !signal?.aborted && flushPendingSteers(step)) continue;
+      if ((emptyToolTurn || truncated || emptyFinal) && turnRecoveries < MAX_TURN_RECOVERIES && step < stepBudget && !signal?.aborted) {
         // The model clearly wanted to keep working (tool_calls with nothing parseable, or output cut by
         // max_tokens, often because thinking consumed it). Do not end the turn: tell it what happened.
         turnRecoveries += 1;
         this.messages.push({
           role: "user",
-          content: emptyToolTurn
+          content: emptyFinal
+            ? "[omr] Your last response had no visible answer and no tool call (a tool call written inside your reasoning or as text is not executed). Continue the task: call the next tool through the function-calling interface, or write your final answer."
+            : emptyToolTurn
             ? "[omr] Your last response ended with finish_reason=tool_calls but contained no valid tool call. Re-issue the tool call with complete JSON arguments, or give your final answer."
             : "[omr] Your last response was cut off by the output token limit before it finished (any partial tool call was discarded). Think less, then issue the next tool call with compact arguments, or give your final answer.",
         });
-        await this.options.trace?.("turn.recovery", {step, reason: finishReason, attempt: turnRecoveries});
+        await this.options.trace?.("turn.recovery", {step, reason: emptyFinal ? "empty_response" : finishReason, attempt: turnRecoveries});
         await this.options.historyCheckpoint?.(this.history, "turn-recovery");
         continue;
+      }
+      if (emptyFinal) {
+        return { text: `${latestText || richestText}\n\n[omr] The model returned ${turnRecoveries + 1} empty responses in a row (no answer, no tool call), so the turn stopped. Send \`continue\` to resume from this context.`.trim(), steps: step, toolCalls: totalToolCalls, aborted: false, status: "partial", finishReason: "empty_response", usage: turnUsage };
       }
       if (incomplete || emptyToolTurn) {
         return {
