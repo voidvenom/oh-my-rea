@@ -4,6 +4,16 @@ This project uses the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) f
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-04
+
+### Added
+
+- `/doctor` and `/doctor json` report REA, provider, isolation and target-binding health. They cover the connected REA version, source, protocol, catalog digest and tool count, native and capability providers, tool surfaces, missing requirements, the target SHA-256 and the available OS isolation backends. The JSON form uses the `omr-doctor/v1` schema, and credentials in endpoint and proxy URLs are redacted.
+- New `plan` and `sandbox` execution modes sit next to the default `normal` mode. Choose one with `--mode normal|plan|sandbox` at launch or `/mode` in a session. `plan` is read-only with no network and blocks the host shell; `/plan` and the `omr_plan` tool keep an approved plan in `plan.json` and `plan.md` and flag drift after approval. `sandbox` runs shell commands and the `omr_sandbox_exec` tool inside bubblewrap, Docker or Podman (`--sandbox-backend auto|bwrap|docker|podman`) with network disabled, the target read-only at `/target/<name>`, a disposable `/work` directory, and the host home and environment hidden. Without an isolation backend it fails closed instead of falling back to the host.
+- The model can ask you questions with the new `omr_ask_user` tool. The TUI opens a question dialog with the recommended option preselected, multi-select, an "Other" free-text answer and tabs for several questions. `--plain` prompts with numbered choices. `--json` emits `ask_user.prompted` / `ask_user.responded` and answers `unavailable` without blocking. SDK hosts can answer through `onAskUser`.
+- The session stores the target SHA-256 (files up to 512 MiB) and the execution mode in `omr.json`. `/status` shows both, and `--resume` restores the mode.
+- omr advertises MCP form elicitation and answers `elicitation/create` requests through the same question dialog. REA 7.0.0 does not send elicitation requests yet (it reports `elicitation: false`), so this path is verified against a test MCP server.
+
 ## [0.9.1] - 2026-12-02
 
 ### Added
