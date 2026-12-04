@@ -57,7 +57,8 @@ import type { Dashboard } from "../dashboard.js";
 import type { LocalizedMessage } from "../i18n/index.js";
 import { JournalTailer } from "../journal.js";
 import type { ChatImageBlock, ChatMessage, ModelPort } from "../model.js";
-import { resolveSubagentSettings, type ModelConfig } from "../modelConfig.js";
+import { estimateDetailedUsageCost, resolveSubagentSettings, type ModelConfig } from "../modelConfig.js";
+import { ReaCompatError, evaluateReaCompatibility, formatReaCompatSummary, type ReaCompatReport } from "../reaCompat.js";
 import { findProfile, type OmrProfile } from "../profiles.js";
 import {
   autonomousWorkflowNote,
@@ -87,6 +88,7 @@ import { SubagentRunner, formatSubagentResult } from "../subagent.js";
 import { asArray, asRecord, asString } from "../values.js";
 import { extractPromptMentions } from "../vision.js";
 import { ModelController } from "./modelController.js";
+import { offlineModeSource, setOfflineEnv, type OfflineSource } from "../airgap.js";
 import { resolveModelCapabilities } from "../capabilities.js";
 import type { OutputSink } from "./output.js";
 import { SessionRuntime, type EvidenceOrigin } from "./sessionRuntime.js";
@@ -169,6 +171,8 @@ export class OmrContext {
   lastTps: number | null = null;
   lastTtftMs: number | null = null;
 
+  reaCompat: ReaCompatReport | null = null;
+  offlineSource: OfflineSource = "off";
   private readyPromise: Promise<void> | null = null;
   private openingPromise: Promise<void> | null = null;
   private booting = false;
@@ -252,6 +256,12 @@ export class OmrContext {
     );
     this.configureInvestigation(this.runtime);
     this.onExecutionStore?.(this.runtime.events);
+
+    this.offlineSource = offlineModeSource(this.env, this.modelController.storedModelConfig, this.opts.offline);
+    if (this.offlineSource !== "off") {
+      setOfflineEnv(this.env, true);
+      this.runtime.policy.setOffline(true);
+    }
 
     this.compactionSettings = resolveCompactionSettings(
       this.env,
@@ -819,6 +829,7 @@ export class OmrContext {
           mode: this.runtime.policy.mode,
           sandboxBackend: this.runtime.policy.sandboxPreference,
           targetSha256: this.runtime.targetSha256,
+          offline: this.runtime.policy.offline,
         },
       );
     } catch (error) {
@@ -891,6 +902,7 @@ export class OmrContext {
     }
     const inheritedMode = previous.policy.mode;
     const inheritedSandboxPref = previous.policy.sandboxPreference;
+    const inheritedOffline = previous.policy.offline;
     await previous.close();
     this.runtime = new SessionRuntime(
       nextSession,
@@ -908,6 +920,7 @@ export class OmrContext {
     );
     this.configureInvestigation(this.runtime);
     this.onExecutionStore?.(this.runtime.events);
+    this.runtime.policy.setOffline(inheritedOffline);
     await this.initializePolicy();
     await this.runtime.setOrigin(origin?.source ?? previous.session, origin?.kind ?? "fork");
     this.readyPromise = null;
@@ -955,6 +968,7 @@ export class OmrContext {
       this.boundProvider = investigation.nativeBinding.provider;
     }
     const usage = runtime.usage.snapshot();
+    const usageCost = estimateDetailedUsageCost(this.modelId, usage);
     const browser = runtime.browser.context.read();
     const tab = browser.tabs.find(tab => tab.id === browser.activeTabId && tab.status !== "closed");
     const browserScope = tab ? {kind:"browser" as const,value:tab.url??tab.id,operation:"camofox_observation",observedAt:tab.capture?.observedAt??tab.lastScreenshot?.observedAt??"",historical:tab.status==="historical"} : browser.local?.status==="owned" ? {kind:"browser" as const,value:browser.local.url,operation:"local_browser",observedAt:"",historical:false} : null;
@@ -991,6 +1005,13 @@ export class OmrContext {
       analysisScope: browserScope ?? investigation.lastAnalysis,
       nativeBinding: investigation.nativeBinding.state,
       estimatedTokens: usage.estimatedTokens,
+      providerTokens: usage.providerTokens,
+      promptTokens: usage.promptTokens,
+      cachedTokens: usage.cachedTokens,
+      cacheHitRate: usageCost.cacheHitRate,
+      cacheSavingsUsd: usageCost.cacheSavingsUsd,
+      actualCostUsd: usageCost.actualUsd,
+      estimatedCostUsd: usageCost.estimatedUsd,
       priorUsageUnknown: usage.priorUsageUnknown,
       journal: state.counts.records,
       journalHealth: state.source,
@@ -1245,9 +1266,28 @@ export class OmrContext {
           .catch(() => {});
       }
       await runtime.forge.initialize();
-      if (runtime.policy.mode !== "normal" && this.rea.find("binary_session")) {
+      const needsDigest = (this.env["OMR_REA_EXPECTED_CATALOG_DIGEST"] ?? "").trim().length > 0;
+      let capPayload: unknown;
+      const needsAvailability = runtime.policy.mode !== "normal" || runtime.policy.offline;
+      if ((needsAvailability || needsDigest) && this.rea.find("binary_session")) {
         const capSnap = await this.rea.call("binary_session", { detail: "complete" }).catch(() => null);
-        if (capSnap && !capSnap.isError) runtime.policy.ingestToolAvailability(capSnap.payload);
+        if (capSnap && !capSnap.isError) {
+          capPayload = capSnap.payload;
+          if (needsAvailability) runtime.policy.ingestToolAvailability(capSnap.payload);
+        }
+      }
+      const compat = evaluateReaCompatibility({
+        serverVersion: connection.serverVersion,
+        toolNames: this.rea.tools().map((tool) => tool.name),
+        binarySessionPayload: capPayload,
+        env: this.env,
+      });
+      this.reaCompat = compat;
+      this.output.emit("rea.compat", { ...compat });
+      void runtime.events.append("rea.compat", { status: compat.status, mode: compat.mode, version: compat.version, findings: compat.findings.map((f) => f.code) }).catch(() => {});
+      if (compat.mode === "strict" && compat.status === "incompatible") throw new ReaCompatError(compat);
+      if (compat.status === "incompatible" || compat.status === "degraded") {
+        this.output.systemNotice(`REA compatibility ${formatReaCompatSummary(compat)}`);
       }
       await this.runtime.restoreEvidence();
       for (const id of this.runtime.importedEvidenceIds) this.evidenceSeen.add(id);

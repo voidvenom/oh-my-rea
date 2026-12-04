@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { isOfflineMode } from "../../airgap.js";
 import { parseLanguage } from "../../i18n/index.js";
 import { rankCatalogTools } from "../../broker.js";
 import { helpText } from "../../commands.js";
@@ -10,7 +11,7 @@ import {
 } from "../../model.js";
 import {
   REASONING_EFFORT_LEVELS,
-  estimateSessionCostUsd,
+  estimateDetailedUsageCost,
   modelConfigPath,
   parseFallbackModelsSpec,
   parseReasoningEffort,
@@ -516,6 +517,9 @@ export const registerSystemHandlers = (registry: CommandRegistry): void => {
       targetSha256: ctx.runtime.targetSha256,
       mode: ctx.runtime.policy.mode,
       sandboxProbe,
+      env: ctx.env,
+      offlineSource: ctx.offlineSource,
+      cliOffline: ctx.opts.offline,
     });
     if (arg === "json") {
       ctx.output.commandResult("doctor", report, JSON.stringify(report, null, 2));
@@ -939,7 +943,8 @@ export const registerSystemHandlers = (registry: CommandRegistry): void => {
     const mc = ctx.modelController;
     const usage = ctx.runtime.usage.snapshot();
     const totalTokens = usage.totalTokens;
-    const costUsd = estimateSessionCostUsd(ctx.modelId, totalTokens);
+    const cost = estimateDetailedUsageCost(ctx.modelId, usage);
+    const costUsd = cost.totalUsd;
     const activeBudget = usage.budgetTokens;
 
     if (!rest.trim()) {
@@ -950,8 +955,9 @@ export const registerSystemHandlers = (registry: CommandRegistry): void => {
       const lines = [
         `session tokens  ${totalTokens.toLocaleString()} (${formatTokenCountShort(totalTokens)})${pct}`,
         `budget cap      ${activeBudget ? `${activeBudget.toLocaleString()} (${formatTokenCountShort(activeBudget)})` : "unlimited (use `/budget 500k` or OMR_BUDGET_TOKENS)"}`,
-        `reserved        ${usage.reservedTokens.toLocaleString()} · estimated ${usage.estimatedTokens.toLocaleString()}${usage.priorUsageUnknown ? " · prior session usage unavailable (use /budget reset for a new baseline)" : ""}`,
-        `est. cost       $${costUsd.toFixed(4)} USD (${ctx.modelId})`,
+        `breakdown       provider ${usage.providerTokens.toLocaleString()}${cost.hasProviderBreakdown ? ` (in ${usage.promptTokens.toLocaleString()} · out ${usage.completionTokens.toLocaleString()}${usage.cachedTokens > 0 ? ` · cache ${usage.cachedTokens.toLocaleString()}${cost.cacheHitRate !== null ? ` [${Math.round(cost.cacheHitRate * 100)}%]` : ""}` : ""})` : ""} · est ~${usage.estimatedTokens.toLocaleString()}`,
+        `reserved        ${usage.reservedTokens.toLocaleString()}${usage.priorUsageUnknown ? " · prior session usage unavailable (use /budget reset for a new baseline)" : ""}`,
+        `est. cost       $${costUsd.toFixed(4)} USD (${ctx.modelId}) · actual $${cost.actualUsd.toFixed(4)} · est ~$${cost.estimatedUsd.toFixed(4)}${cost.cacheSavingsUsd > 0 ? ` · cache saved ~$${cost.cacheSavingsUsd.toFixed(4)}` : ""}`,
       ];
       ctx.output.commandResult(
         "budget",
@@ -962,6 +968,15 @@ export const registerSystemHandlers = (registry: CommandRegistry): void => {
           reserved_tokens: usage.reservedTokens,
           estimated_tokens: usage.estimatedTokens,
           prior_usage_unknown: usage.priorUsageUnknown,
+          provider_tokens: usage.providerTokens,
+          prompt_tokens: usage.promptTokens,
+          completion_tokens: usage.completionTokens,
+          cached_tokens: usage.cachedTokens,
+          cache_write_tokens: usage.cacheWriteTokens,
+          cache_hit_rate: cost.cacheHitRate,
+          actual_cost_usd: cost.actualUsd,
+          estimated_only_cost_usd: cost.estimatedUsd,
+          cache_savings_usd: cost.cacheSavingsUsd,
         },
         lines.join("\n"),
       );
@@ -1085,6 +1100,7 @@ export const registerSystemHandlers = (registry: CommandRegistry): void => {
     }
 
     const fallbackList = mc.modelInfo?.config.fallbackModels ?? [];
+    const offlineNow = isOfflineMode(ctx.env);
 
     if (sub === "probe" || sub === "ping" || sub === "check") {
       const endpoints: Array<{ label: string; url: string }> = [
@@ -1136,10 +1152,12 @@ export const registerSystemHandlers = (registry: CommandRegistry): void => {
       `ping interval ${cfg?.pingIntervalMs ?? 1_500}ms (adjust with \`/net interval <ms>\`)`,
       `max wait      ${cfg?.maxNetworkWaitMs ? `${Math.round(cfg.maxNetworkWaitMs / 1000)}s` : "900s (hold turn until connectivity returns)"}`,
       `failover      ${fallbackList.length > 0 ? fallbackList.join(" → ") : "none (configure with `/failover provider:model,...`)"}`,
+      ...(offlineNow ? ["offline       enabled (air-gap · loopback only; proxies bypassed; see /offline)"] : []),
     ];
     ctx.output.commandResult(
       "net",
       {
+        offline: offlineNow,
         endpoint: baseUrl,
         proxy: proxyUrl,
         ping_interval_ms: cfg?.pingIntervalMs ?? 1_500,
@@ -1258,11 +1276,24 @@ export const registerSystemHandlers = (registry: CommandRegistry): void => {
 
     const spec = tokens[0] ?? "clipboard";
     const inlinePrompt = tokens.slice(1).join(" ").trim();
+    const imgDecision = ctx.runtime.policy.checkViewImage(spec);
+    if (!imgDecision.allowed) {
+      const reason = imgDecision.reason ?? "External image URL loading is blocked by active policy.";
+      ctx.recordPolicyDenied({
+        tool: "omr_view_image",
+        mode: imgDecision.mode,
+        code: imgDecision.code ?? "policy_denied",
+        reason,
+      });
+      ctx.output.fail(reason);
+      return;
+    }
     let loaded;
     try {
       loaded = await loadImageSource(spec, {
         cwd: ctx.cwd,
         sessionDir: ctx.session.dir,
+        env: ctx.env,
       });
     } catch (error) {
       if (!trimmed) {

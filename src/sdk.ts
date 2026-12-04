@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { setOfflineEnv } from "./airgap.js";
 import { parseArgs } from "./args.js";
 import { resolveReaEnv } from "./env.js";
 import { readExecutionEvents, type ExecutionEvent, type ExecutionObservation, type ExecutionStore } from "./execution.js";
@@ -40,6 +41,8 @@ export interface RuntimeOptions {
   readonly cwd?: string; readonly sessionsRootDir?: string; readonly target?: string | null;
   readonly env?: NodeJS.ProcessEnv; readonly model?: string; readonly noModel?: boolean; readonly resume?: string;
   readonly mode?: ExecutionMode; readonly sandboxBackend?: SandboxBackendPreference;
+  /** Air-gap preset: loopback-only networking (same as `--offline` / `OMR_OFFLINE=1`). */
+  readonly offline?: boolean;
   readonly onOutput?: (output: RuntimeOutput) => void;
   readonly onEvent?: (observation: ExecutionObservation) => void;
   readonly onAskUser?: AskUserHandler;
@@ -67,7 +70,8 @@ export interface OmrRuntime {
 export const createRuntime = async (options: RuntimeOptions = {}): Promise<OmrRuntime> => {
   const cwd = resolve(options.cwd ?? process.cwd());
   const {env, sources} = options.env ? {env: {...options.env}, sources: []} : resolveReaEnv();
-  const opts = parseArgs(["node", "omr", "--json", "--plain", ...(options.mode ? ["--mode", options.mode] : []), ...(options.sandboxBackend ? ["--sandbox-backend", options.sandboxBackend] : [])]); opts.target = options.target ? resolve(cwd, options.target) : null; opts.noModel = options.noModel ?? false; opts.model = options.model ?? null;
+  if (options.offline === true) setOfflineEnv(env, true);
+  const opts = parseArgs(["node", "omr", "--json", "--plain", ...(options.offline ? ["--offline"] : []), ...(options.mode ? ["--mode", options.mode] : []), ...(options.sandboxBackend ? ["--sandbox-backend", options.sandboxBackend] : [])]); opts.target = options.target ? resolve(cwd, options.target) : null; opts.noModel = options.noModel ?? false; opts.model = options.model ?? null;
   const targetSha256 = await computeTargetSha256(opts.target);
   const session = await createSession(opts.target, null, {rootDir: options.sessionsRootDir});
   const listeners = new Set<(observation: ExecutionObservation) => void>(); if (options.onEvent) listeners.add(options.onEvent);

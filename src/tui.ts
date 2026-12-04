@@ -144,6 +144,13 @@ export interface UiStatus {
   analysisScope?: import("./investigation.js").AnalysisScope | null;
   nativeBinding?: "unknown" | "open" | "closed";
   estimatedTokens?: number;
+  providerTokens?: number;
+  promptTokens?: number;
+  cachedTokens?: number;
+  cacheHitRate?: number | null;
+  cacheSavingsUsd?: number;
+  actualCostUsd?: number;
+  estimatedCostUsd?: number;
   priorUsageUnknown?: boolean;
   journal: number;
   journalHealth?: import("./journal.js").JournalState["source"];
@@ -3209,6 +3216,9 @@ export class TerminalUi {
       case "unreachable":
         failToUrl((t) => t("picker.status.unreachable", { origin }));
         break;
+      case "offline-blocked":
+        failToUrl((t) => t("offline.endpointBlocked", { origin }));
+        break;
     }
     this.syncFlowTimer();
     this.paint();
@@ -4651,12 +4661,14 @@ export class TerminalUi {
       ? basenameOf(this.status.target)
       : this.i18n.t("hud.noTarget");
     const magicBadge = this.status.magic ? ` · ${this.status.magic.label}` : "";
-    const topModeBadge =
+    const topModeBadgeBase =
       this.status.mode === "plan"
         ? ` ${t.amber}[PLAN·RO]${t.reset}`
         : this.status.mode === "sandbox"
           ? ` ${this.status.policy?.isolation_active ? t.emerald : t.crimson}[SANDBOX:${this.status.policy?.isolation_backend ?? "LOCKED"}]${t.reset}`
           : "";
+    const topAirgapBadge = this.status.policy?.offline ? ` ${t.amber}[AIRGAP]${t.reset}` : "";
+    const topModeBadge = `${topModeBadgeBase}${topAirgapBadge}`;
     const pulseBits = cols >= 68 ? 8 : 6;
     const pulse =
       this.isFlowEnabled() && cols >= 54
@@ -5224,6 +5236,7 @@ export class TerminalUi {
           : mode === "sandbox"
             ? `sandbox (${pol?.isolation_backend ?? "fail-closed"})`
             : "normal";
+      const modeSuffix = pol?.offline ? " · airgap" : "";
       const modeColor =
         mode === "plan"
           ? t.amber
@@ -5232,7 +5245,7 @@ export class TerminalUi {
               ? t.emerald
               : t.crimson
             : t.muted;
-      rows.push(kv(this.i18n.t("hud.mode"), modeVal, modeColor));
+      rows.push(kv(this.i18n.t("hud.mode"), `${modeVal}${modeSuffix}`, modeColor));
     }
     if (this.status.planStatus && this.status.planStatus.status !== "none") {
       const p = this.status.planStatus;
@@ -5320,7 +5333,14 @@ export class TerminalUi {
         t.fg,
       ),
     );
-    rows.push(kv(this.i18n.t("hud.usage"), `${formatTokenCount(this.status.tokens)} tok${this.status.estimatedTokens ? this.i18n.t("hud.estimated", { count: formatTokenCount(this.status.estimatedTokens) }) : ""}${this.status.priorUsageUnknown ? this.i18n.t("hud.prior") : ""}`, t.muted));
+    const estimatedOnly = this.status.providerTokens === 0 && (this.status.estimatedTokens ?? 0) > 0;
+    rows.push(kv(this.i18n.t("hud.usage"), `${estimatedOnly ? "~" : ""}${formatTokenCount(this.status.tokens)} tok${this.status.estimatedTokens ? this.i18n.t("hud.estimated", { count: formatTokenCount(this.status.estimatedTokens) }) : ""}${this.status.priorUsageUnknown ? this.i18n.t("hud.prior") : ""}`, t.muted));
+    if ((this.status.cachedTokens ?? 0) > 0) {
+      const rate = this.status.cacheHitRate != null ? ` (${Math.round(this.status.cacheHitRate * 100)}%)` : "";
+      const savingsUsd = this.status.cacheSavingsUsd ?? 0;
+      const saved = savingsUsd >= 0.01 ? ` -$${savingsUsd.toFixed(2)}` : savingsUsd >= 0.0001 ? ` -$${savingsUsd.toFixed(4)}` : "";
+      rows.push(kv(this.i18n.t("hud.cache"), `${formatTokenCount(this.status.cachedTokens ?? 0)}${rate}${saved}`, t.neonMint));
+    }
 
     if (rows.length + 2 >= height) return rows.slice(0, height);
 
@@ -5666,12 +5686,14 @@ export class TerminalUi {
       this.status.effort !== "auto"
         ? ` ${t.neonCyan}[${this.status.effort}]${t.reset}`
         : "";
-    const statusModeTag =
+    const statusModeTagBase =
       this.status.mode === "plan"
         ? ` ${t.amber}[PLAN]${t.reset}`
         : this.status.mode === "sandbox"
           ? ` ${this.status.policy?.isolation_active ? t.emerald : t.crimson}[SBX:${this.status.policy?.isolation_backend ?? "!"}]${t.reset}`
           : "";
+    const statusAirgapTag = this.status.policy?.offline ? ` ${t.amber}[AIRGAP]${t.reset}` : "";
+    const statusModeTag = `${statusModeTagBase}${statusAirgapTag}`;
     const hasTps =
       typeof this.status.tps === "number" &&
       Number.isFinite(this.status.tps) &&
@@ -5691,7 +5713,7 @@ export class TerminalUi {
     const scrollTag = this.scroll > 0 ? ` · ↑${this.scroll}` : "";
     const tokTag =
       this.status.tokens > 0
-        ? ` · ${formatTokenCount(this.status.tokens)} tok`
+        ? ` · ${this.status.providerTokens === 0 && (this.status.estimatedTokens ?? 0) > 0 ? "~" : ""}${formatTokenCount(this.status.tokens)} tok`
         : "";
 
     let rightRendered: string;

@@ -71,6 +71,7 @@ omr /status                              # one-shot deterministic command
 omr --plain target.apk                   # line REPL mode (no alternate screen)
 omr --json /status                       # versioned JSONL events (omr-events/v1)
 omr --no-model                           # deterministic commands only
+omr --offline                            # air-gap preset: loopback-only networking (alias --airgap)
 omr --model <id>                         # override configured model id
 omr --profile <name>                     # pre-warm cyber/RE profile (recon|malware|vuln|crypto|frida|android|firmware|web)
 omr --mode <normal|plan|sandbox>         # execution mode (default normal: unrestricted; plan: read-only; sandbox: isolated OS/container)
@@ -112,10 +113,11 @@ Update checks use `omr-update.json` in the config directory: `$XDG_CONFIG_HOME/r
 | `/find <query>`                                                                                                    | local    | zero-token search (APK classes, binary strings & procedures)                                             |
 | `/status`                                                                                                          | local    | target, SHA-256 digest, providers, execution mode/plan, Evidence/Unknown counts, tokens & journal        |
 | `/mode [normal\|plan\|sandbox [auto\|bwrap\|docker\|podman]\|status]`                                                | local    | switch or inspect execution mode (`normal` default, `plan` read-only, `sandbox` OS-isolated) (`/policy`) |
+| `/offline [on\|off\|status] [--save]` | local | air-gap preset: loopback-only networking, no registry, models.dev, cloud providers, proxies or remote browsing (`/airgap`, `--offline`, `OMR_OFFLINE`) |
 | `/plan [goal\|show\|approve [normal\|sandbox]\|clear]`                                                               | local    | draft an evidence-backed strategy plan in read-only `plan` mode, inspect it, or approve into execution    |
 | `/evidence [ev_id]`                                                                                                | local    | retained Evidence summary or single record (supports unambiguous prefix)                                 |
 | `/unknowns`                                                                                                        | local    | residual Unknown ledger                                                                                  |
-| `/report [view\|export [path]\|json [path]]`                                                                       | local    | view or export cumulative forensic session report (standalone Markdown or JSON dossier)                  |
+| `/report [view\|export [path]\|json [path]\|manifest [path]\|bundle [dir]\|verify <bundle> [target]]` | local | view or export the forensic dossier, write a versioned `omr-report-manifest/v1` manifest, package a portable bundle, or verify one offline |
 | `/export [path]`                                                                                                   | local    | export canonical Evidence bundle JSON                                                                    |
 | `/journal`                                                                                                         | local    | formatted tail of `journal.jsonl`                                                                        |
 | `/doctor [json]`                                                                                                   | local    | target digest, REA providers, OS isolation backends & redacted JSON (`omr-doctor/v1`)                  |
@@ -123,7 +125,7 @@ Update checks use `omr-update.json` in the config directory: `$XDG_CONFIG_HOME/r
 | `/effort [--save] [level]`                                                                                         | local    | open interactive Thinking Effort bar (`Alt+E`) or set `auto\|off\|minimal\|low\|medium\|high\|xhigh`     |
 | `/providers [id]`                                                                                                  | local    | browse all 33+ cloud, router, local & custom LLM providers                                               |
 | `/failover [provider:model,...\|off] [--save]`                                                                     | local    | configure or inspect automatic multi-provider failover chain (`OMR_FALLBACK_MODELS`)                     |
-| `/budget [<tokens>\|off] [--save]`                                                                                 | local    | inspect session token/cost usage or set a maximum token budget cap (`OMR_BUDGET_TOKENS`)                 |
+| `/budget [<tokens>\|off\|reset] [--save]` | local | session tokens split into provider-reported vs estimated (`~`), prompt-cache hit rate and savings, actual vs estimated cost, or set a token cap (`OMR_BUDGET_TOKENS`) |
 | `/net [status\|probe\|interval <ms>\|wait <ms>]`                                                                   | local    | inspect Net Guard status, proxy routing, or run live latency probes (`/net-guard`, `/ping`)              |
 | `/compact`                                                                                                         | local    | compact older tool outputs into Evidence-preserving stubs                                                |
 | `/binary [on\|eco\|busy\|off]`                                                                                     | local    | toggle continuous binary bitstream & HUD mode (`Ctrl+B`)                                                 |
@@ -467,6 +469,26 @@ Sandbox environment variables and telemetry:
 - `OMR_SANDBOX_IMAGE`: Container image used when the active backend is `docker` or `podman` (defaults to the first local `omr-sandbox:*`, `debian:*`, `ubuntu:*`, `python:*`, `alpine:*`, or `node:*` image).
 - `OMR_SANDBOX_DISABLE=1`: Forces all sandbox probes unavailable so fail-closed guarantees can be verified deterministically without host fallback.
 - `target_sha256`, `mode`, and `policy` (`read_only`, `network`, `isolation_backend`, `isolation_active`, `sandbox_preference`, `sandbox_reason`) are emitted in JSONL `session.start`, `/status`, `/doctor json` (`omr-doctor/v1` also reports `isolation` and `binding.target_sha256`), the web `/dashboard` snapshot, and the TUI HUD.
+
+## Reports, manifests and portable bundles
+
+- `/report manifest [path]` writes `omr-report-manifest/v1` (default `<session>/report-manifest.json`): omr/REA versions, mode, offline flag, target name/format/SHA-256, model, token/cost split, cited Evidence and Unknown IDs, a tool-call chain summary from `execution.jsonl`, and a SHA-256 for every session artifact it lists, closed by a canonical-JSON `manifest_sha256`.
+- `/report export` and `/report json` write a `<out>.manifest.json` sidecar next to the report.
+- `/report bundle [dir]` copies the dossier (`report.md`, `report.json`), plan, task state, Evidence bundle, scripts and the manifest into one directory with paths relative to it.
+- `/report verify <bundleDir|manifest.json> [target]` recomputes every artifact hash and the manifest digest, and checks the target SHA-256 when you pass the original file (`omr-bundle-verify/v1`). It needs no REA and no network: `omr "/report verify ./bundle ./sample.elf"` works with only Node on `PATH`, and exits non-zero when the manifest or any packaged artifact was modified or removed, or when the target hash differs.
+
+## Provider-reported vs estimated usage
+
+`usage.json` stays `schema: 1` and gains counters for prompt, completion, cached and cache-write tokens. `/budget`, `/context`, `/report` and the TUI separate tokens the provider reported from tokens omr could only estimate locally (shown with `~`; the footer and HUD prefix `~` when nothing has been provider-reported yet). Prompt-cache reads and writes are priced at their own rates, so `/budget` shows actual cost, estimated cost and the cache savings; `the `/budget` JSON payload adds `provider_tokens`, `prompt_tokens`, `completion_tokens`, `cached_tokens`, `cache_write_tokens`, `cache_hit_rate`, `actual_cost_usd`, `estimated_only_cost_usd` and `cache_savings_usd`. Prices are approximate per-family rates, not an invoice.
+
+## REA compatibility gate and `omr update`
+
+- omr supports REA `>=6.0.0 <8.0.0` and checks the core tool contract on connect (`omr-rea-compat/v1`, shown as `compat` in `/doctor` and as `rea_compat` in `/doctor json`). `OMR_REA_COMPAT=warn|strict|off` (default `warn`) decides whether an incompatible REA only warns or refuses to start; `OMR_REA_EXPECTED_VERSION` and `OMR_REA_EXPECTED_CATALOG_DIGEST` pin an exact version or catalog digest. In `plan` and `sandbox` modes, or when a digest is pinned, omr reads the full `binary_session` catalog to verify it.
+- `omr update` detects how omr was installed (`npm`, `bun`, `pnpm`, `yarn`, a source `checkout`, or `npx`) and updates with that package manager; checkouts and `npx` print the manual command instead. `omr update --check` only reports whether a newer version exists. With `--offline` / `OMR_OFFLINE=1` it never contacts the registry.
+
+## Air-gap / offline mode
+
+`--offline` (alias `--airgap`), `OMR_OFFLINE=1` / `OMR_AIRGAP=1`, the saved `"offline": true` in `omr-model.json`, the SDK option `createRuntime({ offline: true })` and `/offline on [--save]` turn on one switch: only loopback endpoints (`127.0.0.1`, `localhost`, `::1`) are reachable. While it is on, omr does not check the npm registry, fetch models.dev or non-loopback provider catalogs, probe or call a non-loopback model endpoint (a blocked attempt fails before any request and is never billed), use `HTTP(S)_PROXY`/`ALL_PROXY`, probe Camofox or Tor, run `omr_run` with `network=true`, load remote image URLs, or call REA tools that declare network access, even in `normal` mode. A local model server (Ollama, LM Studio, vLLM, llama.cpp) keeps working. An explicit `OMR_OFFLINE=0` (which `/offline off` sets for the session) overrides the saved setting and the flag. `/offline status` and `/doctor json` (`offline.enabled`, `offline.source` = `cli|env|config|off`) report the state, the HUD and footer show `AIRGAP`, and the setting is stored in `omr.json` so `/resume` keeps it.
 
 ## Session layout
 

@@ -1,3 +1,4 @@
+import { buildOfflineSummary, type OfflineSource, type OfflineSummary } from "./airgap.js";
 import type { BrowserStatusSnapshot } from "./browser.js";
 import type { I18n } from "./i18n/index.js";
 import type { ModelConfigInfo } from "./modelConfig.js";
@@ -10,6 +11,7 @@ import type {
   SandboxBackendPreference,
   SandboxProbeSummary,
 } from "./sandbox.js";
+import { evaluateReaCompatibility, formatReaCompatSummary, type ReaCompatReport } from "./reaCompat.js";
 import { formatReaIdentity } from "./setup.js";
 import { asArray, asRecord, asString } from "./values.js";
 import { VERSION } from "./version.js";
@@ -105,6 +107,8 @@ export interface DoctorReport {
     readonly catalog_digest: string | null;
     readonly tool_count: number;
   };
+  readonly rea_compat: ReaCompatReport;
+  readonly offline: OfflineSummary;
   readonly binding: {
     readonly open: boolean;
     readonly provider_id: string | null;
@@ -171,6 +175,9 @@ export interface BuildDoctorReportInput {
   readonly targetSha256?: string | null | undefined;
   readonly mode?: ExecutionMode | undefined;
   readonly sandboxProbe?: SandboxProbeSummary | null | undefined;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly offlineSource?: OfflineSource | null | undefined;
+  readonly cliOffline?: boolean | undefined;
 }
 
 const optString = (value: unknown): string | null => {
@@ -389,6 +396,19 @@ export const buildDoctorReport = (input: BuildDoctorReportInput): DoctorReport =
       catalog_digest: optString(digests?.["combined_sha256"]),
       tool_count: input.rea?.tools().length ?? 0,
     },
+    rea_compat: evaluateReaCompatibility({
+      serverVersion: reaVersion,
+      toolNames: input.rea?.tools().map((tool) => tool.name) ?? [],
+      binarySessionPayload: input.binarySessionPayload,
+      env: input.env,
+    }),
+    offline: buildOfflineSummary(
+      input.env ?? {},
+      input.modelInfo ? redactUrl(input.modelInfo.config.baseUrl) : null,
+      input.cliOffline ?? false,
+      null,
+      input.offlineSource ?? null,
+    ),
     binding,
     isolation,
     native_providers: nativeProviders,
@@ -447,6 +467,8 @@ export const renderDoctorReport = (report: DoctorReport, i18n: I18n): string => 
     );
   }
 
+  lines.push(`${t("doctor.compat")}  ${formatReaCompatSummary(report.rea_compat)}`);
+
   if (report.binding.open || report.binding.provider_id) {
     const prov = report.binding.provider_id ?? "-";
     const ver = report.binding.provider_version ? ` v${report.binding.provider_version}` : "";
@@ -465,6 +487,10 @@ export const renderDoctorReport = (report: DoctorReport, i18n: I18n): string => 
       : report.isolation.active_backend ?? "-";
   lines.push(
     `${t("doctor.isolation")}  mode=${report.isolation.mode} · active=${report.isolation.active_backend ?? "none"} · ${isoBackends}`,
+  );
+
+  lines.push(
+    `${t("doctor.offline")}  ${report.offline.enabled ? t("offline.on", { source: report.offline.source }) : t("offline.off")}${report.offline.enabled && report.offline.active_endpoint && report.offline.active_endpoint_loopback === false ? ` · ${t("offline.nonLoopback")}` : ""}`,
   );
 
   if (report.native_providers.length > 0) {

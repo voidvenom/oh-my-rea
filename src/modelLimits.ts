@@ -14,6 +14,7 @@
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { isLoopbackUrl, isOfflineMode } from "./airgap.js";
 import { reaCachePath } from "./platform.js";
 import { replaceFileSync } from "./platformFs.js";
 import type { CapabilityMetadata } from "./capabilities.js";
@@ -110,6 +111,8 @@ const loadIndex = async (sources: LimitSources): Promise<ModelsDevIndex | null> 
   const path = reaCachePath(sources.env, "omr-modelsdev.json");
   const cached = readJson<IndexFile>(path);
   if (cached?.version === 1 && now - cached.fetchedAt < INDEX_TTL_MS) return cached.index;
+  // Offline/air-gap never fetches models.dev; a stale on-disk index is still real data.
+  if (isOfflineMode(sources.env)) return cached?.version === 1 ? cached.index : null;
   try {
     const timeout = AbortSignal.timeout(INDEX_TIMEOUT_MS);
     const response = await (sources.fetchImpl ?? fetch)(MODELS_DEV_URL, {
@@ -149,8 +152,9 @@ export const resolveLimits = async (
 
   let metadata: CapabilityMetadata = {};
   let origin: "provider" | "models.dev" = "provider";
+  const blocked = isOfflineMode(sources.env) && !isLoopbackUrl(baseUrl);
   try {
-    metadata = (await sources.live()) ?? {};
+    metadata = blocked ? {} : ((await sources.live()) ?? {});
   } catch {
     metadata = {};
   }

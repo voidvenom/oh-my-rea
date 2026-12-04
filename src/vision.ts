@@ -5,6 +5,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { basename, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { deflateSync, inflateSync } from "node:zlib";
+import { assertLoopbackAllowed } from "./airgap.js";
 import { terminalLink } from "./ansi.js";
 import {
   buildClipboardImageAttachment,
@@ -635,6 +636,7 @@ export const loadImageSource = async (
     readonly cwd?: string | undefined;
     readonly sessionDir?: string | null | undefined;
     readonly timeoutMs?: number | undefined;
+    readonly env?: NodeJS.ProcessEnv | undefined;
   },
 ): Promise<RawClipboardImage> => {
   const cwd = options?.cwd ?? process.cwd();
@@ -665,6 +667,7 @@ export const loadImageSource = async (
   }
 
   if (/^https?:\/\//i.test(trimmed)) {
+    assertLoopbackAllowed(trimmed, "image", options?.env ?? process.env);
     const controller = new AbortController();
     const timer = setTimeout(
       () => controller.abort(),

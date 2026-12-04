@@ -54,7 +54,7 @@ test("REA detection searches PATH instead of running rea, and updateNotice never
     const dist = join(omr, "dist");
     await mkdir(dist, { recursive: true });
     await writeFile(join(omr, "package.json"), '{"type":"module"}');
-    for (const name of ["ansi.js", "env.js", "setup.js", "reaLauncher.js", "platform.js", "platformFs.js", "version.js"]) {
+    for (const name of ["airgap.js", "ansi.js", "env.js", "setup.js", "reaLauncher.js", "platform.js", "platformFs.js", "version.js"]) {
       await copyFile(new URL(`../dist/${name}`, import.meta.url), join(dist, name));
     }
     await cp(new URL("../dist/i18n/", import.meta.url), join(dist, "i18n"), { recursive: true });

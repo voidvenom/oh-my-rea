@@ -1,4 +1,5 @@
 /** Pure validation helpers for user-typed endpoints. No I/O; only types are imported from other omr modules. */
+import { isLoopbackHost } from "./airgap.js";
 import type { CatalogStatus } from "./providers.js";
 
 export type UrlRejectReason = "empty" | "scheme" | "invalid" | "credentials" | "query" | "host" | "too-long";
@@ -21,10 +22,7 @@ const MAX_KEY_LENGTH = 4096;
 // eslint-disable-next-line no-control-regex
 const UNSAFE_URL_CHARS = /[\u0000- \u007f-\u009f‪-‮⁦-⁩\s]/;
 
-export const isLoopbackHost = (hostname: string): boolean => {
-  const host = hostname.toLowerCase();
-  return host === "localhost" || host === "[::1]" || host === "::1" || /^127(?:\.\d{1,3}){3}$/.test(host);
-};
+export { isLoopbackHost } from "./airgap.js";
 
 const isUnusableHost = (hostname: string): boolean => {
   const host = hostname.toLowerCase();

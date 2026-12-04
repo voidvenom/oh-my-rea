@@ -1,4 +1,7 @@
 import { renderPlanMarkdown } from "../../plan.js";
+import { buildOfflineSummary, setOfflineEnv, type OfflineSummary } from "../../airgap.js";
+import { redactUrl } from "../../doctor.js";
+import { saveModelRuntimeSettings } from "../../modelConfig.js";
 import { parseExecutionMode, type ExecutionMode } from "../../policy.js";
 import {
   parseSandboxBackendPreference,
@@ -77,6 +80,82 @@ const formatModeSummary = (
 };
 
 export const registerModeHandlers = (registry: CommandRegistry): void => {
+  registry.register("offline", async (ctx, rest) => {
+    const { t } = ctx.output.i18n;
+    let saveFlag = false;
+    const positional: string[] = [];
+    for (const token of splitShellTokens(rest)) {
+      if (token === "--save" || token === "-s") saveFlag = true;
+      else positional.push(token.toLowerCase());
+    }
+    const sub = positional[0] ?? "status";
+    const known = ["status", "show", "info", "on", "enable", "off", "disable"];
+    if (positional.length > 1 || !known.includes(sub)) {
+      ctx.output.fail(t("offline.usage"));
+      return;
+    }
+    const describe = (): { summary: OfflineSummary; text: string } => {
+      const summary = buildOfflineSummary(
+        ctx.env,
+        ctx.modelController.modelInfo?.config.baseUrl ?? null,
+        ctx.opts.offline,
+        ctx.modelController.storedModelConfig,
+        ctx.offlineSource,
+      );
+      const lines = [`${t("doctor.offline")}  ${summary.enabled ? t("offline.on", { source: summary.source }) : t("offline.off")}`];
+      if (summary.enabled && summary.active_endpoint) {
+        lines.push(
+          t("offline.endpoint", {
+            url: redactUrl(summary.active_endpoint),
+            kind: summary.active_endpoint_loopback ? t("offline.loopback") : t("offline.nonLoopback"),
+          }),
+        );
+      }
+      if (summary.enabled) lines.push(t("offline.blocked", { surfaces: summary.blocked_surfaces.join("; ") }));
+      return { summary, text: lines.join("\n") };
+    };
+
+    if (sub === "status" || sub === "show" || sub === "info") {
+      const { summary, text } = describe();
+      ctx.output.commandResult("offline", summary, text);
+      return;
+    }
+
+    const enable = sub === "on" || sub === "enable";
+    let savedPath: string | null = null;
+    if (saveFlag) {
+      try {
+        savedPath = saveModelRuntimeSettings({ offline: enable }, ctx.env).path;
+      } catch (error) {
+        ctx.output.fail(errorMessageOf(error));
+        return;
+      }
+    }
+    if (enable) {
+      setOfflineEnv(ctx.env, true);
+      ctx.runtime.policy.setOffline(true);
+      ctx.offlineSource = saveFlag ? "config" : "env";
+      if (ctx.rea?.find("binary_session")) {
+        const capSnap = await ctx.rea.call("binary_session", { detail: "complete" }).catch(() => null);
+        if (capSnap && !capSnap.isError) ctx.runtime.policy.ingestToolAvailability(capSnap.payload);
+      }
+    } else {
+      setOfflineEnv(ctx.env, false);
+      ctx.runtime.policy.setOffline(false);
+      ctx.offlineSource = "off";
+    }
+    await ctx.persistMeta();
+    await ctx.runtime.events.append("policy.offline_changed", { offline: enable, source: ctx.offlineSource, saved: savedPath !== null });
+    ctx.output.emit("offline.changed", { offline: enable, source: ctx.offlineSource, policy: ctx.runtime.policy.summary() });
+    await ctx.syncLocalStatus();
+    const { summary, text } = describe();
+    ctx.output.commandResult(
+      "offline",
+      { ...summary, saved_path: savedPath },
+      savedPath ? `${text}\n${t("offline.saved", { path: savedPath })}` : text,
+    );
+  });
+
   registry.register("mode", async (ctx, rest) => {
     const { t } = ctx.output.i18n;
     const tokens = splitShellTokens(rest);

@@ -18,7 +18,8 @@ import { padEndAnsi, visibleWidth } from "./ansi.js";
 import { resolveReaEnv } from "./env.js";
 import type { I18n, LocalizedMessage } from "./i18n/index.js";
 import { reaCheckoutRoot, reaInvocation, resolveReaLauncher, type ReaLauncher, type ReaLauncherSource } from "./reaLauncher.js";
-import { findOnPath, npmInvocation, reaConfigPath } from "./platform.js";
+import { findOnPath, npmInvocation, reaConfigPath, type Invocation } from "./platform.js";
+import { isOfflineMode } from "./airgap.js";
 import { replaceFile } from "./platformFs.js";
 import { VERSION } from "./version.js";
 
@@ -285,7 +286,22 @@ const registryBase = (env: NodeJS.ProcessEnv): string => {
   }
 };
 
+const readStoredOfflineConfig = (env: NodeJS.ProcessEnv): Record<string, unknown> | null => {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(reaConfigPath(env, ["omr-model.json"]), "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+};
+
+const isSetupOffline = (env: NodeJS.ProcessEnv): boolean =>
+  isOfflineMode(env, readStoredOfflineConfig(env));
+
 const fetchLatest = async (env: NodeJS.ProcessEnv, name: string): Promise<string | null> => {
+  if (isSetupOffline(env)) return null;
   try {
     const response = await fetch(`${registryBase(env)}/${name}/latest`, {
       signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
@@ -491,7 +507,7 @@ const matchCachedBinary = (
 const startUpdateCheck = async (
   env: NodeJS.ProcessEnv,
 ): Promise<{ cached: UpdateInfo | null; refreshed: Promise<UpdateInfo | null> } | null> => {
-  if (env["OMR_NO_UPDATE_CHECK"] === "1" || env["CI"]) return null;
+  if (env["OMR_NO_UPDATE_CHECK"] === "1" || env["CI"] || isSetupOffline(env)) return null;
   const cache = await readCache(env);
   // A future timestamp (clock moved back) counts as stale, so it cannot suppress checks.
   const age = cache ? Date.now() - cache.checkedAt : Number.POSITIVE_INFINITY;
@@ -554,7 +570,7 @@ export const recordConnectedReaVersion = async (
   serverVersion: string | null | undefined,
 ): Promise<UpdateInfo | null> => {
   if (!launcher || !serverVersion) return null;
-  if (env["OMR_NO_UPDATE_CHECK"] === "1" || env["CI"]) return null;
+  if (env["OMR_NO_UPDATE_CHECK"] === "1" || env["CI"] || isSetupOffline(env)) return null;
   const parsed = parseVersion(serverVersion);
   if (!parsed) return null;
   const version = parsed.join(".");
@@ -638,14 +654,115 @@ export const announceRelease = async (
 
 // ── install / update ──────────────────────────────────────────────────────────
 
-const npmInstallGlobal = (spec: string, env: NodeJS.ProcessEnv = process.env): Promise<number> =>
+const runInstall = (invocation: Invocation | null | undefined, env: NodeJS.ProcessEnv): Promise<number> =>
   new Promise((resolve) => {
-    const invocation = npmInvocation(["install", "--global", spec], env);
     if (!invocation) { resolve(127); return; }
     const child = spawn(invocation.command, invocation.args, { env, stdio: "inherit" });
     child.once("error", () => resolve(127));
     child.once("close", (code) => resolve(code ?? 1));
   });
+
+const npmInstallGlobal = (spec: string, env: NodeJS.ProcessEnv = process.env): Promise<number> =>
+  runInstall(npmInvocation(["install", "--global", spec], env), env);
+
+// ── install provenance ────────────────────────────────────────────────────────
+
+export type InstallManager = "npm" | "bun" | "pnpm" | "yarn" | "checkout" | "npx";
+
+export interface InstallProvenance {
+  readonly manager: InstallManager;
+  readonly root: string;
+  /** Human-readable manual update command (checkout only). */
+  readonly command: string | null;
+  /** Base install invocation without the package spec; null when the manager is not on PATH. */
+  readonly invocation: Invocation | null;
+  /** True when omr must not run an install itself (local checkout or an ephemeral npx cache). */
+  readonly manual: boolean;
+  readonly reason?: string;
+}
+
+const forwardSlashes = (path: string): string => path.replace(/\\/g, "/");
+
+const underPrefix = (root: string, prefix: string | undefined): boolean => {
+  const dir = prefix?.trim();
+  if (!dir) return false;
+  const base = forwardSlashes(dir).replace(/\/+$/, "").toLowerCase();
+  return forwardSlashes(root).toLowerCase().startsWith(`${base}/`);
+};
+
+export const buildPackageUpdateInvocation = (
+  manager: InstallManager,
+  spec: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  lookup: typeof findOnPath = findOnPath,
+): Invocation | null => {
+  const external = (name: string, args: readonly string[]): Invocation | null => {
+    const found = lookup(name, env, platform);
+    return found ? { command: found, args: [...args] } : null;
+  };
+  switch (manager) {
+    case "npm": return npmInvocation(["install", "--global", spec], env, platform, process.execPath, existsSync, lookup) ?? null;
+    case "bun": return external("bun", ["add", "-g", spec]);
+    case "pnpm": return external("pnpm", ["add", "-g", spec]);
+    case "yarn": return external("yarn", ["global", "add", spec]);
+    default: return null;
+  }
+};
+
+export const updateCommandText = (manager: InstallManager, spec: string): string => {
+  switch (manager) {
+    case "bun": return `bun add -g ${spec}`;
+    case "pnpm": return `pnpm add -g ${spec}`;
+    case "yarn": return `yarn global add ${spec}`;
+    case "npx": return `npx ${spec}`;
+    default: return `npm install --global ${spec}`;
+  }
+};
+
+const baseInvocation = (
+  manager: InstallManager,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  lookup: typeof findOnPath,
+): Invocation | null => {
+  const full = buildPackageUpdateInvocation(manager, "", env, platform, lookup);
+  return full ? { command: full.command, args: full.args.slice(0, -1) } : null;
+};
+
+/** Which package manager put this package here. An empty root means unknown, which updates through npm. */
+export const detectInstallManager = (
+  pkgRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  lookup: typeof findOnPath = findOnPath,
+): InstallProvenance => {
+  const root = pkgRoot;
+  const normalized = forwardSlashes(root);
+  const result = (manager: InstallManager, extra: Partial<InstallProvenance> = {}): InstallProvenance => ({
+    manager,
+    root,
+    command: null,
+    invocation: manager === "checkout" || manager === "npx" ? null : baseInvocation(manager, env, platform, lookup),
+    manual: manager === "checkout" || manager === "npx",
+    ...extra,
+  });
+  if (!root) return result("npm");
+  if (!/(?:^|\/)node_modules(?:\/|$)/i.test(normalized) && existsSync(join(root, ".git"))) {
+    return result("checkout", { command: checkoutUpdateCommand(root, "npm install"), reason: "local git checkout" });
+  }
+  if (/(?:^|\/)_npx(?:\/|$)/i.test(normalized)) return result("npx", { reason: "ephemeral npx cache" });
+  if (/(?:^|\/)\.bun\/install\/global(?:\/|$)/i.test(normalized) || underPrefix(root, env["BUN_INSTALL"] ? `${env["BUN_INSTALL"]}/install/global` : undefined)) return result("bun");
+  if (/(?:^|\/)pnpm\/global(?:\/|$)|(?:^|\/)\.local\/share\/pnpm(?:\/|$)/i.test(normalized) || underPrefix(root, env["PNPM_HOME"])) return result("pnpm");
+  if (/(?:^|\/)(?:\.config\/yarn|\.yarn|yarn)\/global(?:\/|$)/i.test(normalized)) return result("yarn");
+  return result("npm");
+};
+
+/** Package root of the installed REA, when the launcher resolves to a real `scripts/rea.mjs` package. */
+const reaInstallRoot = (launcher: ReaLauncher): string | null => {
+  const pkgJson = reaPackageJsonPath(realpathSafeSync(reaEntryPath(launcher.path)));
+  return pkgJson ? dirname(pkgJson) : null;
+};
 
 const nodeVersion = (): Version => parseVersion(process.version) ?? [0, 0, 0];
 
@@ -674,6 +791,10 @@ export const ensureRea = async (env: NodeJS.ProcessEnv = process.env, language =
   if (resolveReaLauncher(env) || resolveReaLauncher(resolveReaEnv(env).env)) return null;
   const { t } = await language();
   const error = (message: string): void => { process.stderr.write(`${t("common.error", { message })}\n`); };
+  if (isSetupOffline(env)) {
+    error(t("setup.offlineMissingRea", { package: REA_PACKAGE }));
+    return 1;
+  }
 
   const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
   if (!interactive) {
@@ -726,34 +847,70 @@ const higherVersion = (a: string | null | undefined, b: string | null | undefine
   return compareVersions(va, vb) >= 0 ? a! : b!;
 };
 
-/** `omr update`: bring omr and REA to the latest npm release. */
+interface UpdateTarget {
+  readonly name: "omr" | "rea";
+  readonly spec: string;
+  readonly from: string;
+  readonly install: InstallProvenance;
+}
+
+/** `omr update`: bring omr and REA to the latest release with the package manager that installed each one. */
 export const runUpdate = async (
   env: NodeJS.ProcessEnv = process.env,
   language?: I18n,
-  options: { readonly omrRoot?: string } = {},
+  options: { readonly omrRoot?: string; readonly checkOnly?: boolean } = {},
 ): Promise<number> => {
   const i18n = language ?? await english();
   const { t } = i18n;
+  if (isSetupOffline(env)) {
+    process.stderr.write(`${t("common.error", { message: t("setup.offlineUpdate") })}\n`);
+    return 1;
+  }
   const omrRoot = options.omrRoot ?? omrPackageRoot();
-  const omrCheckout = isOmrCheckout(omrRoot);
+  const omrInstall = detectInstallManager(omrRoot, env);
   const cache = await refreshCache(env, await readCache(env));
   const rea = detectReaExact(env);
   const launcher = resolveReaLauncher(env);
-  const targets: { name: string; spec: string; from: string }[] = [];
+  const targets: UpdateTarget[] = [];
   const manualNotes: string[] = [];
+  const checkLines: string[] = [];
 
   const latestOmr = cache.latest[OMR_PACKAGE];
+  const omrSpec = `${OMR_PACKAGE}@latest`;
   if (isNewer(latestOmr, VERSION)) {
-    if (omrCheckout) {
+    if (omrInstall.manager === "checkout") {
       manualNotes.push(t("setup.updateCheckoutOmr", { from: VERSION, to: latestOmr!, root: shellDirArg(omrRoot) }));
+    } else if (omrInstall.manager === "npx") {
+      manualNotes.push(t("setup.updateNpx", { package: "omr", command: updateCommandText("npx", omrSpec) }));
     } else {
-      targets.push({ name: "omr", spec: `${OMR_PACKAGE}@latest`, from: VERSION });
+      targets.push({ name: "omr", spec: omrSpec, from: VERSION, install: omrInstall });
+      checkLines.push(t("setup.checkAvailable", { package: "omr", from: VERSION, to: latestOmr!, manager: omrInstall.manager, command: updateCommandText(omrInstall.manager, omrSpec) }));
     }
+  } else if (latestOmr) {
+    checkLines.push(t("setup.checkUpToDate", { package: "omr", version: VERSION, manager: omrInstall.manager }));
   }
 
   const latestRea = cache.latest[REA_PACKAGE];
+  const reaSpec = `${REA_PACKAGE}@latest`;
   if (rea.state === "ok" && rea.source === "path" && isNewer(latestRea, rea.version)) {
-    targets.push({ name: "rea", spec: `${REA_PACKAGE}@latest`, from: rea.version ?? "?" });
+    const reaRoot = launcher ? reaInstallRoot(launcher) : null;
+    const reaInstall = detectInstallManager(reaRoot ?? "", env);
+    if (reaInstall.manager === "npx") {
+      manualNotes.push(t("setup.updateNpx", { package: "rea", command: updateCommandText("npx", reaSpec) }));
+    } else if (reaInstall.manager === "checkout") {
+      manualNotes.push(
+        t("setup.updateCheckoutRea", {
+          from: rea.version ?? "?",
+          to: latestRea!,
+          location: shellDirArg(reaRoot ?? ""),
+          shadow: "",
+          url: reaReleaseUrl(latestRea!),
+        }),
+      );
+    } else {
+      targets.push({ name: "rea", spec: reaSpec, from: rea.version ?? "?", install: reaInstall });
+      checkLines.push(t("setup.checkAvailable", { package: "rea", from: rea.version ?? "?", to: latestRea!, manager: reaInstall.manager, command: updateCommandText(reaInstall.manager, reaSpec) }));
+    }
   } else if (rea.state === "ok" && (rea.source === "checkout" || rea.source === "env") && launcher) {
     const pathCandidate = findOnPath("rea", env);
     const pathVersion = pathCandidate && !sameBinaryPath(pathCandidate, launcher.path)
@@ -774,12 +931,29 @@ export const runUpdate = async (
         shadow,
         url: reaReleaseUrl(bestAvailable),
       }));
+    } else if (rea.version && latestRea) {
+      checkLines.push(
+        t("setup.checkUpToDate", {
+          package: "rea",
+          version: rea.version,
+          manager: rea.source === "checkout" ? "checkout" : "npm",
+        }),
+      );
     }
+  } else if (rea.state === "ok" && rea.version && latestRea) {
+    checkLines.push(t("setup.checkUpToDate", { package: "rea", version: rea.version, manager: launcher && reaInstallRoot(launcher) ? detectInstallManager(reaInstallRoot(launcher)!, env).manager : "npm" }));
   }
 
   if (!cache.latest[OMR_PACKAGE] && !cache.latest[REA_PACKAGE] && manualNotes.length === 0) {
     process.stderr.write(`${t("common.error", { message: t("setup.registryError") })}\n`);
     return 1;
+  }
+  if (options.checkOnly) {
+    for (const line of [...checkLines, ...manualNotes]) process.stdout.write(`${line}\n`);
+    if (checkLines.length === 0 && manualNotes.length === 0) {
+      process.stdout.write(`${t("setup.upToDate", { packages: `omr ${VERSION}${rea.state === "ok" && rea.version ? ` · rea ${rea.version}` : ""}` })}\n`);
+    }
+    return 0;
   }
   if (targets.length === 0 && manualNotes.length === 0) {
     const packages = `omr ${VERSION}${rea.state === "ok" && rea.version ? ` · rea ${rea.version}` : ""}`;
@@ -793,13 +967,23 @@ export const runUpdate = async (
 
   let failed = false;
   for (const target of targets) {
-    process.stdout.write(`${t("setup.updating", { package: target.name, from: target.from, to: target.name === "omr" ? latestOmr : latestRea })}\n`);
-    const code = await npmInstallGlobal(target.spec, env);
+    const to = (target.name === "omr" ? latestOmr : latestRea) ?? "?";
+    const via = target.install.manager;
+    process.stdout.write(`${via === "npm"
+      ? t("setup.updating", { package: target.name, from: target.from, to })
+      : t("setup.updatingVia", { package: target.name, from: target.from, to, manager: via })}\n`);
+    const invocation = buildPackageUpdateInvocation(via, target.spec, env);
+    if (!invocation && via !== "npm") {
+      failed = true;
+      process.stderr.write(`${t("common.error", { message: t("setup.updateManagerMissing", { package: target.name, manager: via, command: updateCommandText(via, target.spec) }) })}\n`);
+      continue;
+    }
+    const code = await runInstall(invocation, env);
     if (code !== 0) {
       failed = true;
       const message = t("setup.updateFailed", { package: target.name, code });
       process.stderr.write(`${t("common.error", { message })}\n${t("setup.permission")}\n`);
-    } else if (target.name === "omr") {
+    } else if (target.name === "omr" && via === "npm") {
       await printInstalledReleaseNotes(env, i18n);
     }
   }

@@ -22,6 +22,11 @@ interface UsageState {
   budgetTokens: number | null;
   totalTokens: number;
   estimatedTokens: number;
+  providerTokens: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+  cacheWriteTokens: number;
   overrunTokens: number;
   priorUsageUnknown: boolean;
   scopes: Record<string, number>;
@@ -38,7 +43,7 @@ export class BudgetExceededError extends Error {
     this.name="BudgetExceededError";
   }
 }
-const emptyState = (): UsageState => ({schema:1,budgetTokens:null,totalTokens:0,estimatedTokens:0,overrunTokens:0,priorUsageUnknown:false,scopes:{},reservations:{}});
+const emptyState = (): UsageState => ({schema:1,budgetTokens:null,totalTokens:0,estimatedTokens:0,providerTokens:0,promptTokens:0,completionTokens:0,cachedTokens:0,cacheWriteTokens:0,overrunTokens:0,priorUsageUnknown:false,scopes:{},reservations:{}});
 const validCount = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
 const billedTokens = (usage: Usage | null): number | null => {
   if (!usage) return null;
@@ -75,7 +80,13 @@ export class UsageLedger {
       }
       const raw=asRecord(JSON.parse(saved));
       if(raw?.["schema"]!==1 || !validCount(raw["totalTokens"]) || !validCount(raw["estimatedTokens"]) || !validCount(raw["overrunTokens"]) || !asRecord(raw["scopes"]) || !asRecord(raw["reservations"])) throw new Error("Invalid saved usage ledger");
-      this.state=raw as unknown as UsageState;
+      for(const key of ["providerTokens","promptTokens","completionTokens","cachedTokens","cacheWriteTokens"] as const) if(raw[key]!==undefined && !validCount(raw[key])) throw new Error(`Invalid saved ${key}`);
+      this.state={...(raw as unknown as UsageState),
+        providerTokens:validCount(raw["providerTokens"])?raw["providerTokens"]:Math.max(0,(raw["totalTokens"] as number)-(raw["estimatedTokens"] as number)),
+        promptTokens:validCount(raw["promptTokens"])?raw["promptTokens"]:0,
+        completionTokens:validCount(raw["completionTokens"])?raw["completionTokens"]:0,
+        cachedTokens:validCount(raw["cachedTokens"])?raw["cachedTokens"]:0,
+        cacheWriteTokens:validCount(raw["cacheWriteTokens"])?raw["cacheWriteTokens"]:0};
       if(raw["budgetTokens"]===undefined) {const initial=this.limitProvider();this.state.budgetTokens=initial!==null&&initial>0?initial:null;}
       else if(raw["budgetTokens"]!==null&&!validCount(raw["budgetTokens"])) throw new Error("Invalid saved budget cap");
       for(const value of Object.values(this.state.scopes)) if(!validCount(value)) throw new Error("Invalid saved scope usage");
@@ -92,7 +103,7 @@ export class UsageLedger {
   private scopeTokens(scope:string):number {const value=this.state.scopes[scope];return validCount(value)?value:0;}
   snapshot(scope="primary"):UsageSnapshot {
     const budgetTokens=this.state.budgetTokens!==null&&this.state.budgetTokens>0?this.state.budgetTokens:null;
-    return {totalTokens:this.state.totalTokens,scopeTokens:this.scopeTokens(scope),budgetTokens,reservedTokens:Object.values(this.state.reservations).reduce((sum,r)=>sum+r.reservedTokens,0),estimatedTokens:this.state.estimatedTokens,priorUsageUnknown:this.state.priorUsageUnknown,overrunTokens:this.state.overrunTokens,reservations:Object.keys(this.state.reservations).length};
+    return {totalTokens:this.state.totalTokens,scopeTokens:this.scopeTokens(scope),budgetTokens,reservedTokens:Object.values(this.state.reservations).reduce((sum,r)=>sum+r.reservedTokens,0),estimatedTokens:this.state.estimatedTokens,providerTokens:this.state.providerTokens,promptTokens:this.state.promptTokens,completionTokens:this.state.completionTokens,cachedTokens:this.state.cachedTokens,cacheWriteTokens:this.state.cacheWriteTokens,priorUsageUnknown:this.state.priorUsageUnknown,overrunTokens:this.state.overrunTokens,reservations:Object.keys(this.state.reservations).length};
   }
   private async publish(state:UsageState,type:string,data:Record<string,unknown>):Promise<void> {
     await writeJsonAtomic(this.path,state);this.state=state;await this.trace?.append(type,data);
@@ -118,8 +129,12 @@ export class UsageLedger {
       const reservation=this.state.reservations[id];if(!reservation) throw new Error(`No active usage reservation ${id}`);
       const reported=unbilled?0:billedTokens(usage);const charge=reported??reservation.reservedTokens;
       const reservations={...this.state.reservations};delete reservations[id];
-      const state:UsageState={...this.state,reservations,totalTokens:this.state.totalTokens+charge,estimatedTokens:this.state.estimatedTokens+(reported===null?charge:0),overrunTokens:this.state.overrunTokens+Math.max(0,charge-reservation.reservedTokens),scopes:{...this.state.scopes,[reservation.scope]:this.scopeTokens(reservation.scope)+charge}};
-      await this.publish(state,"usage.charged",{id,scope:reservation.scope,model:reservation.model,tokens:charge,source:unbilled?"local-not-dispatched":reported===null?"reserved-estimate":"provider",overrunTokens:Math.max(0,charge-reservation.reservedTokens)});
+      const counted=!unbilled&&reported!==null;
+      const count=(value:unknown):number=>validCount(value)?Math.ceil(value):0;
+      const p=counted?count(usage?.prompt_tokens):0,c=counted?count(usage?.completion_tokens):0,cw=counted?count(usage?.cache_write_tokens):0;
+      const cached=counted?Math.min(p>0?p:Number.MAX_SAFE_INTEGER,count(usage?.cached_tokens)):0;
+      const state:UsageState={...this.state,reservations,totalTokens:this.state.totalTokens+charge,estimatedTokens:this.state.estimatedTokens+(reported===null?charge:0),providerTokens:this.state.providerTokens+(counted?charge:0),promptTokens:this.state.promptTokens+p,completionTokens:this.state.completionTokens+c,cachedTokens:this.state.cachedTokens+cached,cacheWriteTokens:this.state.cacheWriteTokens+cw,overrunTokens:this.state.overrunTokens+Math.max(0,charge-reservation.reservedTokens),scopes:{...this.state.scopes,[reservation.scope]:this.scopeTokens(reservation.scope)+charge}};
+      await this.publish(state,"usage.charged",{id,scope:reservation.scope,model:reservation.model,tokens:charge,promptTokens:p,completionTokens:c,cachedTokens:cached,cacheWriteTokens:cw,source:unbilled?"local-not-dispatched":reported===null?"reserved-estimate":"provider",overrunTokens:Math.max(0,charge-reservation.reservedTokens)});
     });
   }
   async reset(note:string):Promise<void> {

@@ -29,6 +29,7 @@ export interface PolicyDecision {
 
 export interface PolicySummary {
   readonly mode: ExecutionMode;
+  readonly offline: boolean;
   readonly read_only: boolean;
   readonly network: "host" | "none";
   readonly isolation_backend: SandboxBackendId | null;
@@ -97,6 +98,10 @@ const SANDBOX_BLOCKED_EFFECTS: ReadonlySet<string> = new Set([
   "accessesNetwork",
 ]);
 
+/** Web/remote capture REA tools blocked by offline/air-gap even in normal mode. */
+const OFFLINE_NETWORK_REA_RE =
+  /^(?:list_browser_|inspect_web_|analyze_web_|discover_webmcp_|capture_browser_|observe_web_|inspect_web_network_|list_electron_|inspect_electron_page$|list_javascript_runtime_|observe_javascript_runtime$)/;
+
 const READ_ONLY_META_TOOLS: ReadonlySet<string> = new Set([
   "rea_tools",
   "rea_guide",
@@ -133,6 +138,7 @@ export class SessionPolicy {
   private _mode: ExecutionMode;
   private _sandboxPreference: SandboxBackendPreference;
   private _sandboxProbe: SandboxProbeSummary | null = null;
+  private _offline = false;
   private readonly reaEffects = new Map<string, Set<string>>();
 
   constructor(
@@ -153,6 +159,15 @@ export class SessionPolicy {
 
   get sandboxProbe(): SandboxProbeSummary | null {
     return this._sandboxProbe;
+  }
+
+  /** Offline/air-gap: no non-loopback network, even in `normal` mode. */
+  get offline(): boolean {
+    return this._offline;
+  }
+
+  setOffline(enabled: boolean): void {
+    this._offline = enabled;
   }
 
   setMode(
@@ -206,8 +221,9 @@ export class SessionPolicy {
         : null;
     return {
       mode: this._mode,
+      offline: this._offline,
       read_only: this._mode === "plan",
-      network: this._mode === "normal" ? "host" : "none",
+      network: this._mode === "normal" && !this._offline ? "host" : "none",
       isolation_backend:
         this._mode === "sandbox" ? (active?.id ?? null) : null,
       isolation_active: this._mode === "sandbox" && active !== null,
@@ -221,7 +237,15 @@ export class SessionPolicy {
     readOnlyHint: boolean | null | undefined,
     caller: "model" | "operator" = "model",
   ): PolicyDecision {
-    if (this._mode === "normal") return allow("normal");
+    if (this._mode === "normal") {
+      if (this._offline) {
+        const networked = OFFLINE_NETWORK_REA_RE.test(name) || this.reaEffects.get(name)?.has("accessesNetwork") === true;
+        if (networked) {
+          return deny("normal", "offline_no_network", `Offline/air-gap mode blocks network REA tool "${name}". Turn it off with /offline off.`);
+        }
+      }
+      return allow("normal");
+    }
 
     if (this._mode === "plan") {
       if (caller === "operator" && name === "close_binary") {
@@ -365,12 +389,19 @@ export class SessionPolicy {
   }
 
   checkBrowserTool(name: string, args: Record<string, unknown>): PolicyDecision {
-    if (this._mode === "normal") return allow("normal");
+    if (this._mode === "normal" && !this._offline) return allow("normal");
     if (name === "omr_browser") {
       const action = asString(args["action"]).trim().toLowerCase() || "status";
       if (READ_ONLY_BROWSER_ACTIONS.has(action)) {
         return allow(this._mode);
       }
+    }
+    if (this._mode === "normal") {
+      return deny(
+        "normal",
+        "offline_no_network",
+        `Offline/air-gap mode blocks browser action "${name}" (${asString(args["action"]) || "interactive"}). Turn it off with /offline off.`,
+      );
     }
     return deny(
       this._mode,
@@ -380,7 +411,12 @@ export class SessionPolicy {
   }
 
   checkScriptRun(args: Record<string, unknown>): PolicyDecision {
-    if (this._mode === "normal") return allow("normal");
+    if (this._mode === "normal") {
+      if (this._offline && args["network"] === true) {
+        return deny("normal", "offline_no_network", "Offline/air-gap mode blocks omr_run with network=true. Turn it off with /offline off.");
+      }
+      return allow("normal");
+    }
     if (this._mode === "plan") {
       return deny(
         "plan",
@@ -425,7 +461,16 @@ export class SessionPolicy {
   }
 
   checkScreenshot(mode: string): PolicyDecision {
-    if (this._mode === "normal") return allow("normal");
+    if (this._mode === "normal") {
+      if (this._offline && mode === "browser") {
+        return deny(
+          "normal",
+          "offline_no_network",
+          "Offline/air-gap mode blocks browser screenshots (network disabled). Turn it off with /offline off.",
+        );
+      }
+      return allow("normal");
+    }
     if (mode === "binary") return allow(this._mode);
     return deny(
       this._mode,
@@ -435,7 +480,12 @@ export class SessionPolicy {
   }
 
   checkViewImage(source: string): PolicyDecision {
-    if (this._mode === "normal") return allow("normal");
+    if (this._mode === "normal") {
+      if (this._offline && /^https?:\/\//i.test(source.trim())) {
+        return deny("normal", "offline_no_network", "Offline/air-gap mode blocks external URL loading in omr_view_image.");
+      }
+      return allow("normal");
+    }
     if (/^https?:\/\//i.test(source.trim())) {
       return deny(
         this._mode,
@@ -457,7 +507,7 @@ export class SessionPolicy {
       readonly currentTarget?: string | null | undefined;
     } = {},
   ): PolicyDecision {
-    if (this._mode === "normal") {
+    if (this._mode === "normal" && !this._offline) {
       if (name === "omr_sandbox_exec") {
         return this.checkLocalTool(name, args, false);
       }

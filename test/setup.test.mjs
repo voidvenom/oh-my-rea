@@ -82,7 +82,7 @@ test("runUpdate skips npm for checkout omr/rea, warns about shadowed PATH rea, a
     await mkdir(join(omrRepo, ".git"), { recursive: true });
     await mkdir(installedOmr, { recursive: true });
     await writeFile(join(omrFixture, "package.json"), '{"type":"module"}');
-    for (const name of ["ansi.js", "env.js", "setup.js", "reaLauncher.js", "platform.js", "platformFs.js", "version.js"]) {
+    for (const name of ["airgap.js", "ansi.js", "env.js", "setup.js", "reaLauncher.js", "platform.js", "platformFs.js", "version.js"]) {
       await copyFile(new URL(`../dist/${name}`, import.meta.url), join(omrFixtureDist, name));
     }
     await cp(new URL("../dist/i18n/", import.meta.url), join(omrFixtureDist, "i18n"), { recursive: true });
@@ -140,7 +140,7 @@ test("runUpdate skips npm for checkout omr/rea, warns about shadowed PATH rea, a
     await mkdir(omrWithSiblingDist, { recursive: true });
     await mkdir(siblingReaScripts, { recursive: true });
     await writeFile(join(omrWithSibling, "package.json"), '{"type":"module"}');
-    for (const name of ["ansi.js", "env.js", "setup.js", "reaLauncher.js", "platform.js", "platformFs.js", "version.js"]) {
+    for (const name of ["airgap.js", "ansi.js", "env.js", "setup.js", "reaLauncher.js", "platform.js", "platformFs.js", "version.js"]) {
       await copyFile(new URL(`../dist/${name}`, import.meta.url), join(omrWithSiblingDist, name));
     }
     await cp(new URL("../dist/i18n/", import.meta.url), join(omrWithSiblingDist, "i18n"), { recursive: true });

@@ -1,5 +1,6 @@
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { isOfflineMode, setOfflineEnv } from "../../airgap.js";
 import { padEndAnsi } from "../../ansi.js";
 import { inspectTargetMagic } from "../../binaryArt.js";
 import {
@@ -16,10 +17,11 @@ import {
 import { saveCustomCommandFile } from "../../customCommands.js";
 import { readFileTail } from "../../journal.js";
 import type { ModelPort } from "../../model.js";
-import { estimateSessionCostUsd } from "../../modelConfig.js";
+import { estimateDetailedUsageCost } from "../../modelConfig.js";
 import { parseSessionSnapshot } from "../../broker.js";
 import { ReaLauncherMissingError } from "../../rea.js";
 import { formatReaIdentity } from "../../setup.js";
+import { reportMeta, runReportBundle, runReportManifest, runReportVerify, writeReportSidecar } from "../reportSupport.js";
 import {
   compactJson,
   ledgerHealthLabel,
@@ -216,6 +218,7 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
           ? `sandbox (${policySummary.isolation_backend ?? "fail-closed"} · net=none)`
           : "normal (unrestricted)";
     lines.push(row(t("hud.mode"), modeDetail));
+    if (policySummary.offline) lines.push(row(t("hud.offline"), t("offline.on", { source: ctx.offlineSource })));
     const planSnap = ctx.runtime.plan.approvalStatus(ctx.currentTarget, ctx.runtime.targetSha256);
     if (planSnap.plan) {
       lines.push(row(t("hud.plan"), `${planSnap.status} · ${planSnap.plan.plan_sha256.slice(0, 12)}… · ${planSnap.plan.goal.slice(0, 48)}`));
@@ -244,6 +247,7 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
         session: ctx.session.id,
         target_sha256: ctx.runtime.targetSha256,
         mode: policySummary.mode,
+        offline: policySummary.offline,
         policy: policySummary,
         plan: planSnap.plan
           ? { status: planSnap.status, plan_sha256: planSnap.plan.plan_sha256, goal: planSnap.plan.goal }
@@ -340,6 +344,10 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
   registry.register("report", async (ctx, rest) => {
     const parts = splitShellTokens(rest);
     const sub = (parts[0] ?? "view").toLowerCase();
+    if (sub === "verify") {
+      await runReportVerify(ctx, parts.slice(1));
+      return;
+    }
     const report = sub === "view"
       ? await readFileTail(ctx.session.reportPath, 262_144)
       : await readFile(ctx.session.reportPath, "utf8").catch((error: unknown) => {
@@ -366,8 +374,10 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
     } catch {
       scriptsList = [];
     }
-    const totalTokens = ctx.agent?.totalTokens ?? 0;
-    const costUsd = estimateSessionCostUsd(ctx.modelId, totalTokens);
+    const usageSnap = ctx.runtime.usage.snapshot();
+    const totalTokens = ctx.agent?.totalTokens ?? usageSnap.totalTokens;
+    const costDetail = estimateDetailedUsageCost(ctx.modelId, usageSnap);
+    const costUsd = costDetail.totalUsd;
 
     const buildDossierMarkdown = (): string => {
       const evArr = [...citedEv];
@@ -381,7 +391,11 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
         `| **Target** | \`${ctx.currentTarget ?? "(none)"}\`${ctx.currentMagic ? ` (${ctx.currentMagic.label})` : ""} |`,
         `| **Model** | \`${ctx.modelId}\` |`,
         `| **Profile** | \`${ctx.activeProfile?.id ?? "default"}\` |`,
+        `| **Mode** | \`${ctx.runtime.policy.mode}\` |`,
+        `| **Target SHA-256** | ${ctx.runtime.targetSha256 ? `\`${ctx.runtime.targetSha256}\`` : "(unavailable)"} |`,
+        `| **REA** | ${ctx.rea?.serverVersion ? `\`${ctx.rea.serverVersion}\`` : "(unknown)"} |`,
         `| **Tokens & Est. Cost** | ${totalTokens.toLocaleString()} tokens (~$${costUsd.toFixed(4)} USD) |`,
+        `| **Token Source** | provider ${usageSnap.providerTokens.toLocaleString()} · estimated ${usageSnap.estimatedTokens.toLocaleString()} · cached ${usageSnap.cachedTokens.toLocaleString()} · actual $${costDetail.actualUsd.toFixed(4)} · est ~$${costDetail.estimatedUsd.toFixed(4)} · cache saved ~$${costDetail.cacheSavingsUsd.toFixed(4)} |`,
         `| **Evidence Ledger** | ${evArr.length} cited record(s)${evArr.length > 0 ? `: ${evArr.slice(0, 20).map((e) => `\`${e}\``).join(", ")}` : ""} |`,
         `| **Residual Unknowns** | ${unkArr.length} cited unknown(s)${unkArr.length > 0 ? `: ${unkArr.slice(0, 20).map((u) => `\`${u}\``).join(", ")}` : ""} |`,
         `| **Synthesized Scripts** | ${scriptsList.length > 0 ? scriptsList.map((s) => `\`${s}\``).join(", ") : "(none)"} |`,
@@ -392,6 +406,48 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
         "",
       ].join("\n");
     };
+
+    const meta = reportMeta(ctx, citedEv, citedUnk, usageSnap, costDetail);
+    const buildDossierJson = (): Record<string, unknown> => ({
+      protocol: "omr-report/v1",
+      generated_at: new Date().toISOString(),
+      session_id: ctx.session.id,
+      session_dir: ctx.session.dir,
+      target: ctx.currentTarget,
+      target_sha256: ctx.runtime.targetSha256,
+      target_format: ctx.currentMagic?.label ?? null,
+      mode: ctx.runtime.policy.mode,
+      rea_version: ctx.rea?.serverVersion ?? null,
+      model: ctx.modelId,
+      profile: ctx.activeProfile?.id ?? null,
+      tokens: totalTokens,
+      estimated_cost_usd: costUsd,
+      usage: {
+        provider_tokens: usageSnap.providerTokens,
+        estimated_tokens: usageSnap.estimatedTokens,
+        prompt_tokens: usageSnap.promptTokens,
+        completion_tokens: usageSnap.completionTokens,
+        cached_tokens: usageSnap.cachedTokens,
+        cache_write_tokens: usageSnap.cacheWriteTokens,
+        actual_cost_usd: costDetail.actualUsd,
+        estimated_only_cost_usd: costDetail.estimatedUsd,
+        cache_savings_usd: costDetail.cacheSavingsUsd,
+      },
+      evidence_ids: [...citedEv],
+      unknown_ids: [...citedUnk],
+      scripts: scriptsList,
+      messages_count: Math.max(0, messages.length - 1),
+      report_markdown: report.trim(),
+    });
+
+    if (sub === "manifest") {
+      await runReportManifest(ctx, parts[1], meta);
+      return;
+    }
+    if (sub === "bundle") {
+      await runReportBundle(ctx, parts[1], meta, buildDossierMarkdown(), buildDossierJson());
+      return;
+    }
 
     if (
       sub === "json" ||
@@ -404,29 +460,15 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
       const outPath = rawOut
         ? resolveTargetPath(rawOut, ctx.cwd)
         : join(ctx.session.dir, "forensic-report.json");
-      const dossier = {
-        protocol: "omr-report/v1",
-        generated_at: new Date().toISOString(),
-        session_id: ctx.session.id,
-        session_dir: ctx.session.dir,
-        target: ctx.currentTarget,
-        target_format: ctx.currentMagic?.label ?? null,
-        model: ctx.modelId,
-        profile: ctx.activeProfile?.id ?? null,
-        tokens: totalTokens,
-        estimated_cost_usd: costUsd,
-        evidence_ids: [...citedEv],
-        unknown_ids: [...citedUnk],
-        scripts: scriptsList,
-        messages_count: Math.max(0, messages.length - 1),
-        report_markdown: report.trim(),
-      };
+      const dossier = buildDossierJson();
       await mkdir(dirname(outPath), { recursive: true });
       await writeFile(outPath, `${JSON.stringify(dossier, null, 2)}\n`, "utf8");
+      const sidecar = await writeReportSidecar(ctx, outPath, meta);
       ctx.output.commandResult(
         "report",
         {
           format: "json",
+          ...sidecar,
           output_path: outPath,
           evidence_count: citedEv.size,
           unknown_count: citedUnk.size,
@@ -453,10 +495,12 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
       const md = buildDossierMarkdown();
       await mkdir(dirname(outPath), { recursive: true });
       await writeFile(outPath, md, "utf8");
+      const sidecar = await writeReportSidecar(ctx, outPath, meta);
       ctx.output.commandResult(
         "report",
         {
           format: "markdown",
+          ...sidecar,
           output_path: outPath,
           evidence_count: citedEv.size,
           unknown_count: citedUnk.size,
@@ -715,15 +759,28 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
         ctx.opts.sandboxBackend !== "auto"
           ? ctx.opts.sandboxBackend
           : (savedMeta.sandboxBackend ?? ctx.runtime.policy.sandboxPreference);
+      const explicitOffline = Boolean(ctx.opts.offline) || ["OMR_OFFLINE", "OMR_AIRGAP"].some((key) => (ctx.env[key] ?? "").trim() !== "");
+      const inheritedOffline = explicitOffline ? isOfflineMode(ctx.env, ctx.modelController.storedModelConfig) : savedMeta.offline;
       const continuation = await forkSession(source, loaded.messages, loaded.summary.target, ctx.modelId, {
         label: "resume",
         rootDir: ctx.sessionsRootDir,
         mode: inheritedMode,
         sandboxBackend: inheritedSandbox,
+        offline: inheritedOffline,
         targetSha256: savedMeta.targetSha256,
       });
       await ctx.switchSession(continuation, {source, kind: "resume"});
       ctx.runtime.policy.setMode(inheritedMode, inheritedSandbox);
+      if (inheritedOffline !== ctx.runtime.policy.offline || (inheritedOffline && ctx.offlineSource === "off")) {
+        ctx.runtime.policy.setOffline(inheritedOffline);
+        if (inheritedOffline) {
+          setOfflineEnv(ctx.env, true);
+          ctx.offlineSource = "config";
+        } else {
+          setOfflineEnv(ctx.env, false);
+          ctx.offlineSource = "off";
+        }
+      }
       await ctx.initializePolicy();
       await ctx.persistMeta();
       await ctx.ensureConnected();
@@ -1162,6 +1219,10 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
       : `active (${activePrimaryLabel})`;
     // "conservative-default" is a placeholder, not a fact: never present it as the model's window.
     const windowUnknown = usage.windowSource === "conservative-default";
+    const usageSnap = ctx.runtime.usage.snapshot();
+    const breakdown = usageSnap.providerTokens > 0 || usageSnap.estimatedTokens > 0
+      ? ` (provider ${formatTokenCountShort(usageSnap.providerTokens)} · est ~${formatTokenCountShort(usageSnap.estimatedTokens)}${usageSnap.cachedTokens > 0 ? ` · cache ${formatTokenCountShort(usageSnap.cachedTokens)}` : ""})`
+      : "";
     const lines = [
       windowUnknown
         ? `context    ${formatTokenCountShort(usage.tokens)} tokens used · window unknown`
@@ -1173,7 +1234,7 @@ export const registerSessionHandlers = (registry: CommandRegistry): void => {
         : `trigger    ${formatTokenCountShort(usage.thresholdTokens)} tokens → ${ctx.compactionSettings.strategy}`,
       `compactor  ${compactorLabel}`,
       `messages   ${ctx.agent ? ctx.agent.history.length - 1 : 0} · history ≈ ${formatTokenCountShort(estimateTokens(ctx.agent?.historyChars() ?? 0))} tokens`,
-      `session    ${formatTokenCountShort(ctx.agent?.totalTokens ?? 0)} tokens billed`,
+      `session    ${formatTokenCountShort(ctx.agent?.totalTokens ?? usageSnap.totalTokens)} tokens billed${breakdown}`,
     ];
     ctx.output.commandResult(
       "context",

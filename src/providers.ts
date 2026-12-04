@@ -1,3 +1,4 @@
+import { isLoopbackUrl as isLoopbackEndpoint, isOfflineMode } from "./airgap.js";
 import { asArray, asRecord, asString } from "./values.js";
 import { parseCapabilityMetadata, type CapabilityMetadata } from "./capabilities.js";
 import { sameEndpoint, validateCustomBaseUrl } from "./customEndpoint.js";
@@ -33,7 +34,7 @@ export const ROUTER_PRODUCTS: Readonly<Record<RouterProduct, { readonly name: st
 };
 export type CatalogStatus =
   | "loading" | "ok" | "partial" | "empty" | "auth-required" | "denied" | "api-not-found"
-  | "malformed" | "too-large" | "redirect" | "timeout" | "unreachable" | "http-error" | "offline";
+  | "malformed" | "too-large" | "redirect" | "timeout" | "unreachable" | "http-error" | "offline" | "offline-blocked";
 export type ProviderProvenance = "builtin" | "config" | "config-named" | "env-router" | "detected" | "session";
 
 export interface ResolvedProvider {
@@ -1079,9 +1080,14 @@ export const extractLiveModelsFromPayload = (
 export const fetchProviderModels = async (
   provider: ResolvedProvider,
   signal?: AbortSignal,
+  env?: NodeJS.ProcessEnv,
 ): Promise<ResolvedProvider> => {
   if (!provider.baseUrl) return provider;
   if (!provider.connected && !provider.local) return provider;
+  // Offline/air-gap: only loopback catalogs are fetched; everything else keeps its configured models.
+  if (env && isOfflineMode(env) && !isLoopbackEndpoint(provider.baseUrl)) {
+    return { ...provider, liveLoaded: false, catalogStatus: "offline-blocked", error: null };
+  }
 
   const timeoutMs = provider.local ? 1_200 : 12_000;
   const makeSignal = (): AbortSignal => {
@@ -1281,11 +1287,12 @@ export const fetchProviderModels = async (
 export const refreshAllProviders = async (
   providers: readonly ResolvedProvider[],
   signal?: AbortSignal,
+  env?: NodeJS.ProcessEnv,
 ): Promise<ResolvedProvider[]> =>
   Promise.all(
     providers.map((provider) =>
       provider.connected || provider.local
-        ? fetchProviderModels(provider, signal)
+        ? fetchProviderModels(provider, signal, env)
         : Promise.resolve(provider),
     ),
   );

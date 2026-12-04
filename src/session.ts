@@ -464,6 +464,7 @@ export interface OmrMetaExtras {
   readonly mode?: ExecutionMode | undefined;
   readonly sandboxBackend?: SandboxBackendPreference | undefined;
   readonly targetSha256?: string | null | undefined;
+  readonly offline?: boolean | undefined;
 }
 
 export const readOmrMeta = async (
@@ -472,6 +473,7 @@ export const readOmrMeta = async (
   readonly mode: ExecutionMode | null;
   readonly sandboxBackend: SandboxBackendPreference | null;
   readonly targetSha256: string | null;
+  readonly offline: boolean;
 }> => {
   try {
     const raw = JSON.parse(await readFile(join(sessionDir, "omr.json"), "utf8"));
@@ -483,9 +485,10 @@ export const readOmrMeta = async (
         asString(rec?.["sandbox_backend"]),
       ),
       targetSha256: /^[0-9a-f]{64}$/i.test(sha) ? sha : null,
+      offline: rec?.["offline"] === true,
     };
   } catch {
-    return { mode: null, sandboxBackend: null, targetSha256: null };
+    return { mode: null, sandboxBackend: null, targetSha256: null, offline: false };
   }
 };
 
@@ -501,11 +504,12 @@ export const writeOmrMeta = async (
       ? { forkedFrom: forkedOrExtras, ...extra }
       : { ...forkedOrExtras, ...extra };
   const existing =
-    opts.mode === undefined || opts.sandboxBackend === undefined || opts.targetSha256 === undefined
+    opts.mode === undefined || opts.sandboxBackend === undefined || opts.targetSha256 === undefined || opts.offline === undefined
       ? await readOmrMeta(info.dir)
       : null;
   const mode = opts.mode ?? existing?.mode ?? "normal";
   const sandboxBackend = opts.sandboxBackend ?? existing?.sandboxBackend ?? "auto";
+  const offline = opts.offline ?? existing?.offline ?? false;
   const targetSha256 =
     opts.targetSha256 !== undefined
       ? opts.targetSha256
@@ -519,6 +523,7 @@ export const writeOmrMeta = async (
         target_sha256: targetSha256,
         mode,
         sandbox_backend: sandboxBackend,
+        ...(offline ? { offline: true } : {}),
         model,
         updated_at: new Date().toISOString(),
         host: { kind: "in-process" },
@@ -659,6 +664,7 @@ export const forkSession = async (
     mode?: ExecutionMode | undefined;
     sandboxBackend?: SandboxBackendPreference | undefined;
     targetSha256?: string | null | undefined;
+    offline?: boolean | undefined;
   } = {},
 ): Promise<SessionInfo> => {
   const sourceMeta = await readOmrMeta(source.dir);
@@ -683,7 +689,7 @@ export const forkSession = async (
   }
 
   // Copy markdown report and operator directives if present
-  for (const fileName of ["report.md", "operator-directives.md", "evidence-bundle.json", "execution.jsonl", "usage.json", "task-state.json", "plan.json", "plan.md", "browser-state.json", "investigation-state.json"]) {
+  for (const fileName of ["report.md", "report-manifest.json", "operator-directives.md", "evidence-bundle.json", "execution.jsonl", "usage.json", "task-state.json", "plan.json", "plan.md", "browser-state.json", "investigation-state.json"]) {
     const srcFile = join(source.dir, fileName);
     await copyFile(srcFile, join(forked.dir, fileName)).catch((error: unknown) => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
   }
@@ -730,6 +736,7 @@ export const forkSession = async (
     forkedFrom: source.id,
     mode: options.mode ?? sourceMeta.mode ?? "normal",
     sandboxBackend: options.sandboxBackend ?? sourceMeta.sandboxBackend ?? "auto",
+    offline: options.offline ?? sourceMeta.offline,
     targetSha256:
       options.targetSha256 !== undefined
         ? options.targetSha256

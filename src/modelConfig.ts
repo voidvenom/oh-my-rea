@@ -7,6 +7,7 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import { reaConfigPath } from "./platform.js";
+import { isOfflineMode } from "./airgap.js";
 import { replaceFileSync } from "./platformFs.js";
 import { sameEndpoint } from "./customEndpoint.js";
 import {
@@ -123,6 +124,8 @@ export interface ModelConfig {
   fallbackModels?: readonly string[];
   /** Optional session token budget cap (`OMR_BUDGET_TOKENS` / `/budget`); `null` or `undefined` means unlimited. */
   budgetTokens?: number | null;
+  /** Offline/air-gap: a function is re-read on every request so `/offline on|off` applies immediately. */
+  offline?: boolean | (() => boolean);
   /** Optional custom connectivity probe (defaults to DNS + TCP handshake against `baseUrl`). */
   networkProbe?: (
     baseUrl: string,
@@ -296,6 +299,83 @@ export const estimateSessionCostUsd = (
   return Number(((totalTokens / 1_000_000) * perMillionUsd).toFixed(4));
 };
 
+export interface ModelCostRates {
+  readonly inputPerMillion: number;
+  readonly outputPerMillion: number;
+  readonly cachedInputPerMillion: number;
+  readonly cacheWritePerMillion: number;
+  /** Used only when a provider reported a total but no prompt/completion split. */
+  readonly blendedPerMillion: number;
+}
+
+const rates = (input: number, output: number, cached: number, write: number, blended: number): ModelCostRates => ({
+  inputPerMillion: input, outputPerMillion: output, cachedInputPerMillion: cached, cacheWritePerMillion: write, blendedPerMillion: blended,
+});
+
+/** Approximate $/1M-token rates by model family. They are estimates, not a bill. */
+export const resolveModelCostRates = (modelId: string): ModelCostRates => {
+  const lower = modelId.toLowerCase();
+  if (lower.includes("ollama") || lower.includes("lmstudio") || lower.includes("llamacpp") || lower.includes("vllm")) return rates(0, 0, 0, 0, 0);
+  if (lower.includes("opus") || lower.includes("gpt-4.5") || lower.includes("o1-pro")) return rates(15, 75, 1.5, 18.75, 18);
+  if (
+    lower.includes("sonnet") || lower.includes("gpt-4o") || lower.includes("gpt-4.1") || lower.includes("gpt-5") ||
+    lower.includes("gemini-2.5-pro") || lower.includes("grok-3")
+  ) return rates(3, 15, 0.3, 3.75, 4.5);
+  if (
+    lower.includes("haiku") || lower.includes("mini") || lower.includes("flash") || lower.includes("deepseek") || lower.includes("qwen")
+  ) return rates(0.3, 1.2, 0.03, 0.375, 0.6);
+  return rates(2, 8, 0.2, 2.5, 3.0);
+};
+
+export interface DetailedUsageInput {
+  readonly totalTokens: number;
+  readonly providerTokens: number;
+  readonly estimatedTokens: number;
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly cachedTokens: number;
+  readonly cacheWriteTokens: number;
+}
+
+export interface DetailedCostEstimate {
+  /** Cost of provider-reported usage (prompt cache priced separately when the provider reported it). */
+  readonly actualUsd: number;
+  /** Cost of tokens omr could only estimate locally (blended rate). */
+  readonly estimatedUsd: number;
+  readonly totalUsd: number;
+  readonly cacheSavingsUsd: number;
+  readonly cacheHitRate: number | null;
+  readonly hasProviderBreakdown: boolean;
+}
+
+const usd = (value: number): number => Number((Number.isFinite(value) ? value : 0).toFixed(4));
+
+export const estimateDetailedUsageCost = (modelId: string, usage: DetailedUsageInput): DetailedCostEstimate => {
+  const price = resolveModelCostRates(modelId);
+  const hasProviderBreakdown = usage.promptTokens + usage.completionTokens > 0;
+  let actual: number;
+  let savings = 0;
+  if (hasProviderBreakdown) {
+    const cachedRead = Math.min(usage.cachedTokens, usage.promptTokens);
+    const cacheWrite = Math.min(usage.cacheWriteTokens, Math.max(0, usage.promptTokens - cachedRead));
+    const uncached = Math.max(0, usage.promptTokens - cachedRead - cacheWrite);
+    const unsplitProvider = Math.max(0, usage.providerTokens - (usage.promptTokens + usage.completionTokens));
+    actual = (uncached * price.inputPerMillion + cachedRead * price.cachedInputPerMillion + cacheWrite * price.cacheWritePerMillion + usage.completionTokens * price.outputPerMillion + unsplitProvider * price.blendedPerMillion) / 1_000_000;
+    savings = (cachedRead * Math.max(0, price.inputPerMillion - price.cachedInputPerMillion)) / 1_000_000;
+  } else {
+    actual = (usage.providerTokens / 1_000_000) * price.blendedPerMillion;
+  }
+  const estimated = (usage.estimatedTokens / 1_000_000) * price.blendedPerMillion;
+  return {
+    actualUsd: usd(actual),
+    estimatedUsd: usd(estimated),
+    totalUsd: usd(actual + estimated),
+    cacheSavingsUsd: usd(savings),
+    cacheHitRate: usage.promptTokens > 0 ? Number(Math.min(1, usage.cachedTokens / usage.promptTokens).toFixed(4)) : null,
+    hasProviderBreakdown,
+  };
+};
+
 /**
  * Parse optional `providerId:modelId` syntax only when `providerId` matches a known
  * discovered provider ID (preserving Ollama `:tag` model names like `qwen3:32b` and
@@ -371,6 +451,7 @@ const limitsFrom = (
     ...(maxRetries !== null ? { maxRetries: Math.max(0, Math.trunc(maxRetries)) } : {}),
     ...(fallbackModels.length > 0 ? { fallbackModels } : {}),
     ...(budgetTokens !== null ? { budgetTokens } : {}),
+    ...(isOfflineMode(env, stored) ? { offline: true } : {}),
     ...(pingIntervalMs !== null && pingIntervalMs > 0
       ? { pingIntervalMs: Math.trunc(pingIntervalMs) }
       : {}),
@@ -761,6 +842,7 @@ export const saveModelRuntimeSettings = (
     readonly pingIntervalMs?: number | undefined;
     readonly maxNetworkWaitMs?: number | undefined;
     readonly language?: "en" | "tr";
+    readonly offline?: boolean | null | undefined;
   },
   env: NodeJS.ProcessEnv = process.env,
 ): { path: string; backupPath: string | null } => {
@@ -779,6 +861,10 @@ export const saveModelRuntimeSettings = (
 
   const next: Record<string, unknown> = { ...existing };
   if (patch.language) next["language"] = patch.language;
+  if (patch.offline !== undefined) {
+    if (patch.offline === true) next["offline"] = true;
+    else delete next["offline"];
+  }
   if (patch.fallbackModels !== undefined) {
     if (patch.fallbackModels.length > 0) {
       next["fallback_models"] = [...patch.fallbackModels];

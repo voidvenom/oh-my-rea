@@ -1,3 +1,4 @@
+import { isLoopbackUrl, isOfflineMode } from "./airgap.js";
 import { createHash } from "node:crypto";
 import { boundedGet } from "./boundedHttp.js";
 import { isLoopbackHost, sameEndpoint, validateCustomBaseUrl } from "./customEndpoint.js";
@@ -65,6 +66,7 @@ export const routerCandidates = (env: NodeJS.ProcessEnv): readonly RouterCandida
     const checked = validateCustomBaseUrl(raw);
     if (checked.ok) out.push({ origin: checked.value.origin, apiBase: checked.value.baseUrl, explicit: product });
   }
+  if (isOfflineMode(env)) return out.filter((candidate) => isLoopbackUrl(candidate.origin));
   if (env["OMR_ROUTER_DISCOVERY"]?.trim() === "0" || proxyConfigured(env)) return out;
   const explicit = out.map((candidate) => candidate.origin);
   for (const port of parsePorts(env["OMR_ROUTER_PORTS"])) {
@@ -265,7 +267,10 @@ const routerKey = (product: RouterProduct, env: NodeJS.ProcessEnv): string => en
 
 export const discoverLocalRouters = async (options: DiscoverOptions): Promise<readonly DiscoveredRouter[]> => {
   const { env, signal } = options;
-  const candidates = options.candidates ?? routerCandidates(env);
+  const rawCandidates = options.candidates ?? routerCandidates(env);
+  const candidates = isOfflineMode(env)
+    ? rawCandidates.filter((candidate) => isLoopbackUrl(candidate.origin))
+    : rawCandidates;
   const now = options.now ?? Date.now;
   const identitySignal = AbortSignal.any([signal, AbortSignal.timeout(DISCOVERY_LIMITS.scanBudgetMs)]);
   const winners = new Map<RouterProduct, { readonly index: number; router: DiscoveredRouter }>();

@@ -470,6 +470,13 @@ export const registerWorkflowHandlers = (registry: CommandRegistry): void => {
       return;
     }
     if (sub === "tabs" || sub === "list") {
+      const tabsDecision = ctx.runtime.policy.checkBrowserTool("camofox_list_tabs", {});
+      if (!tabsDecision.allowed) {
+        const reason = tabsDecision.reason ?? `Browser action "${sub}" denied by ${tabsDecision.mode} mode.`;
+        ctx.recordPolicyDenied({ tool: "camofox_list_tabs", mode: tabsDecision.mode, code: tabsDecision.code ?? "policy_denied", reason });
+        ctx.output.fail(reason);
+        return;
+      }
       const res = await ctx.browserManager.call("camofox_list_tabs", {});
       if (res.isError) {
         ctx.output.fail(res.text);

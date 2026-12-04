@@ -45,6 +45,7 @@ import {
   type ResolvedProvider,
 } from "../providers.js";
 import { resolveLimits } from "../modelLimits.js";
+import { assertLoopbackAllowed, isLoopbackUrl, isOfflineMode } from "../airgap.js";
 import type { OutputSink } from "./output.js";
 
 export interface ModelControllerCallbacks {
@@ -95,6 +96,7 @@ export class ModelController {
       ((config: ModelConfig) =>
         new ModelClient({
           ...config,
+          offline: () => isOfflineMode(this.env),
           onNetworkStatus:
             config.onNetworkStatus ??
             ((notice) => {
@@ -261,7 +263,7 @@ export class ModelController {
         return provider.models.find((candidate) => candidate.id === config.model)?.capabilities;
       }
       const timeout = AbortSignal.timeout(6_000);
-      state.refreshed = await fetchProviderModels(provider, signal ? AbortSignal.any([signal, timeout]) : timeout);
+      state.refreshed = await fetchProviderModels(provider, signal ? AbortSignal.any([signal, timeout]) : timeout, this.env);
       return state.refreshed.models.find((candidate) => candidate.id === config.model)?.capabilities;
     };
     const resolved = await resolveLimits(providerId, config.baseUrl, config.model, { env: this.env, live, ...(signal ? { signal } : {}) });
@@ -451,7 +453,7 @@ export class ModelController {
         : this.baseProviders;
       // Routers (env-configured or saved) are refreshed by the bounded catalog fetch in the discovery job.
       const refreshed = new Map(
-        (await refreshAllProviders(toRefresh.filter((p) => !p.product))).map((p) => [p.id, p]),
+        (await refreshAllProviders(toRefresh.filter((p) => !p.product), undefined, this.env)).map((p) => [p.id, p]),
       );
       this.setBaseProviders(toRefresh.map((p) => refreshed.get(p.id) ?? p));
       await discovery;
@@ -488,6 +490,7 @@ export class ModelController {
       } catch {
         continue;
       }
+      if (isOfflineMode(this.env) && !isLoopbackUrl(origin)) continue;
       candidates.unshift({ origin, apiBase: provider.baseUrl, explicit: provider.product, apiKey: provider.apiKey });
     }
     return candidates;
@@ -607,6 +610,7 @@ export class ModelController {
     const checked = validateCustomBaseUrl(request.rawUrl);
     if (!checked.ok) return { status: "invalid-url" };
     const value = checked.value;
+    if (isOfflineMode(this.env) && !value.loopback) return { status: "offline-blocked", origin: value.origin };
     if (request.key.kind === "env" && !this.env[request.key.name]?.trim()) return { status: "env-missing", origin: value.origin };
     const apiKey = this.resolveKeyInput(request.key);
     const { fetchCatalog, DISCOVERY_LIMITS } = await import("../localRouters.js");
@@ -958,6 +962,7 @@ export class ModelController {
         `Invalid endpoint URL "${rawBaseUrl}". Expected http:// or https:// base URL.`,
       );
     }
+    assertLoopbackAllowed(baseUrl, "custom endpoint", this.env);
     const existingEnvName =
       this.modelInfo?.config.apiKeyEnv ||
       (typeof this.storedModelConfig?.["api_key_env"] === "string"
@@ -1016,7 +1021,7 @@ export class ModelController {
       error: null,
     };
 
-    const refreshed = await fetchProviderModels(probeCandidate);
+    const refreshed = await fetchProviderModels(probeCandidate, undefined, this.env);
     const selectedModel = (
       explicitModel?.trim() ||
       refreshed.models[0]?.id ||

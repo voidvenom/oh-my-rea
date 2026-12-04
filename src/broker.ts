@@ -1568,6 +1568,7 @@ export class ReaBroker {
       loaded = await loadImageSource(source, {
         cwd: process.cwd(),
         sessionDir: this.rea.sessionDir ?? null,
+        env: this.options.scriptEnv,
       });
     } catch (error) {
       return {
@@ -1802,7 +1803,7 @@ export class ReaBroker {
       const images: ChatImageBlock[] = [...(result.images ?? [])];
       let imageNote = "";
       if (!result.isError && screenshot && ["camofox_snapshot", "camofox_screenshot"].includes(name)) {
-        try { const loaded = await loadImageSource(screenshot, { cwd: process.cwd(), sessionDir: this.rea.sessionDir ?? null }); images.push({ mimeType: loaded.mimeType, data: loaded.bytes.toString("base64") }); }
+        try { const loaded = await loadImageSource(screenshot, { cwd: process.cwd(), sessionDir: this.rea.sessionDir ?? null, env: this.options.scriptEnv }); images.push({ mimeType: loaded.mimeType, data: loaded.bytes.toString("base64") }); }
         catch (error) { imageNote = `\nScreenshot could not be loaded into model context: ${error instanceof Error ? error.message : String(error)}`; }
       }
       return {

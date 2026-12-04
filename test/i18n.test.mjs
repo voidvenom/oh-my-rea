@@ -145,6 +145,7 @@ test("the CLI loads only its selected catalog, saves language additively and pre
         mode: "normal",
         policy: {
           mode: "normal",
+          offline: false,
           read_only: false,
           network: "host",
           isolation_backend: null,

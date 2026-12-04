@@ -14,6 +14,8 @@ export interface LaunchOptions {
   json: boolean;
   plain: boolean;
   noModel: boolean;
+  /** `--offline` / `--airgap`: only loopback endpoints are reachable. */
+  offline: boolean;
   help: boolean;
   version: boolean;
   model: string | null;
@@ -51,6 +53,7 @@ export const parseArgs = (argv: string[]): LaunchOptions => {
     json: false,
     plain: false,
     noModel: false,
+    offline: false,
     help: false,
     version: false,
     model: null,
@@ -67,6 +70,7 @@ export const parseArgs = (argv: string[]): LaunchOptions => {
     if (arg === "--json") opts.json = true;
     else if (arg === "--plain") opts.plain = true;
     else if (arg === "--no-model") opts.noModel = true;
+    else if (arg === "--offline" || arg === "--airgap") opts.offline = true;
     else if (arg === "--dashboard") opts.dashboard = true;
     else if (arg === "--lang" || arg.startsWith("--lang=")) {
       const value = parseLanguage(arg === "--lang" ? args[++index] : arg.slice("--lang=".length));
@@ -116,7 +120,8 @@ export const parseArgs = (argv: string[]): LaunchOptions => {
   if (positional.length === 0) return opts;
 
   const first = positional[0]!;
-  if ((first === "changelog" || ((first === "setup" || first === "update") && positional.length === 1)) && !existsSync(first)) {
+  const updateOnly = first === "update" && positional.slice(1).every((arg) => arg === "--check");
+  if ((first === "changelog" || (first === "setup" && positional.length === 1) || updateOnly) && !existsSync(first)) {
     opts.subcommand = { name: first, args: positional.slice(1) };
     return opts;
   }

@@ -7,6 +7,7 @@ import {
   type LaunchOptions,
 } from "./args.js";
 import { beginEarlyInput, releaseEarlyInput } from "./earlyInput.js";
+import { setOfflineEnv } from "./airgap.js";
 import { resolveReaEnv } from "./env.js";
 import { I18n } from "./i18n/index.js";
 import { SUPPORT_URL } from "./support.js";
@@ -66,18 +67,22 @@ const main = async (): Promise<number> => {
     }
     const setup = await import("./setup.js");
     const { env } = resolveReaEnv();
-    return name === "setup" ? setup.runSetup(env, i18n) : setup.runUpdate(env, i18n);
+    const subEnv = opts.offline ? (() => { const copy = { ...env }; setOfflineEnv(copy, true); return copy; })() : env;
+    return name === "setup" ? setup.runSetup(subEnv, i18n) : setup.runUpdate(subEnv, i18n, { checkOnly: args.includes("--check") });
   }
 
   const wantsTui = !opts.plain && !opts.json && !opts.command && !opts.goal && process.env["TERM"] !== "dumb" && Boolean(process.stdin.isTTY && process.stdout.isTTY);
   const setup = await import("./setup.js");
   // Status is a local diagnostic and must remain usable when the REA launcher is absent.
-  const stop = /^\/status\s*$/i.test(opts.command ?? "") ? null
-    : await setup.ensureRea(process.env, async () => { await languageReady(); return i18n; });
+  const localOnly = /^\/(?:status\s*$|report\s+verify\b|(?:offline|airgap)(?:\s|$))/i.test(opts.command ?? "");
+  const launchEnv = opts.offline ? (() => { const copy = { ...process.env }; setOfflineEnv(copy, true); return copy; })() : process.env;
+  const stop = localOnly ? null
+    : await setup.ensureRea(launchEnv, async () => { await languageReady(); return i18n; });
   if (stop !== null) return stop;
   if (!wantsTui && !opts.json && process.stdout.isTTY) {
+    const noticeEnv = opts.offline ? (() => { const copy = { ...resolveReaEnv().env }; setOfflineEnv(copy, true); return copy; })() : resolveReaEnv().env;
     const notices = languageReady().then(() =>
-      setup.announceRelease(resolveReaEnv().env, (notice) => process.stderr.write(`${notice(i18n.t)}\n`)),
+      setup.announceRelease(noticeEnv, (notice) => process.stderr.write(`${notice(i18n.t)}\n`)),
     ).catch(() => {});
     if (opts.command || opts.goal) await notices;
   }

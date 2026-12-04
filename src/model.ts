@@ -1,3 +1,4 @@
+import { AirgapBlockedError, isLoopbackUrl, isOfflineMode } from "./airgap.js";
 import { resolveModelCapabilities, estimateRequestTokens, ContextOverflowError, type ModelCapabilities } from "./capabilities.js";
 import { lookup } from "node:dns/promises";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -57,6 +58,8 @@ export interface Usage {
   total_tokens: number | null;
   /** Prompt tokens served from the provider prompt cache (a subset of `prompt_tokens`). */
   cached_tokens?: number | null;
+  /** Prompt tokens written to the provider prompt cache (Anthropic `cache_creation_input_tokens`). */
+  cache_write_tokens?: number | null;
 }
 
 export interface StreamResult {
@@ -147,6 +150,12 @@ export interface SessionUsageView {
   readonly budgetTokens: number | null;
   readonly reservedTokens: number;
   readonly estimatedTokens: number;
+  /** Provider-reported tokens (a subset of `totalTokens`; the rest is a local estimate). */
+  readonly providerTokens: number;
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly cachedTokens: number;
+  readonly cacheWriteTokens: number;
 }
 export interface SummaryResult {readonly summary: string; readonly usage: Usage | null;}
 export interface ModelAttemptAccounting {
@@ -264,6 +273,8 @@ export const resolveProxyForEndpoint = (
   baseUrl: string,
   env: NodeJS.ProcessEnv = process.env,
 ): { proxyUrl: string; host: string; port: number } | null => {
+  // Offline/air-gap never routes through a proxy, so a loopback request cannot leave the machine.
+  if (isOfflineMode(env)) return null;
   try {
     const target = new URL(baseUrl);
     const noProxy = env["NO_PROXY"] ?? env["no_proxy"] ?? "";
@@ -334,6 +345,9 @@ export const probeEndpointConnectivity = async (
         : 80;
   } catch {
     return { ok: false, latencyMs: 0, reason: "INVALID_URL", viaProxy: null };
+  }
+  if (isOfflineMode(env) && !isLoopbackUrl(baseUrl)) {
+    return { ok: false, latencyMs: 0, reason: "OFFLINE_BLOCKED", viaProxy: null };
   }
 
   const proxy = resolveProxyForEndpoint(baseUrl, env);
@@ -644,6 +658,7 @@ const usageOf = (value: unknown): Usage | null => {
       (prompt !== null && completion !== null ? prompt + completion : null),
   };
   if (cached !== null) usage.cached_tokens = cached;
+  if (cacheWrite !== null) usage.cache_write_tokens = cacheWrite;
   return usage;
 };
 
@@ -1124,6 +1139,7 @@ export class ModelClient implements ModelPort {
           prompt: user,
           maxTokens,
         };
+    this.assertOnline(url);
     const response = await fetch(url, {
       method: "POST",
       headers,
@@ -1192,6 +1208,13 @@ export class ModelClient implements ModelPort {
     return this.config.protocol === "anthropic-messages"
       ? `${this.config.baseUrl}/messages`
       : `${this.config.baseUrl}/chat/completions`;
+  }
+
+  /** Offline/air-gap gate: nothing but a loopback endpoint may be contacted, and a blocked attempt is never billed. */
+  private assertOnline(url: string): void {
+    const offline = this.config.offline;
+    const active = typeof offline === "function" ? offline() : (offline ?? isOfflineMode(process.env));
+    if (active && !isLoopbackUrl(url)) throw new AirgapBlockedError(url, "model");
   }
 
   /**
@@ -1540,6 +1563,7 @@ export class ModelClient implements ModelPort {
 
     for (let fallback = 0; ; fallback += 1) {
       const { body, extras } = this.openAiBody(messages, tools);
+      this.assertOnline(this.endpoint);
       const response = await fetch(this.endpoint, {
         method: "POST",
         headers,
@@ -1783,6 +1807,7 @@ export class ModelClient implements ModelPort {
           payload["thinking"] = budget >= 1024 ? {type: "enabled", budget_tokens: budget} : {type: "disabled"};
         }
       }
+      this.assertOnline(this.endpoint);
       response = await fetch(this.endpoint, {
         method: "POST",
         headers,

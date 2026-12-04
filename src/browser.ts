@@ -1,5 +1,6 @@
 import { type ChildProcess, execFile, execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { isOfflineMode } from "./airgap.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { join, resolve } from "node:path";
@@ -845,9 +846,33 @@ export class BrowserManager {
     return BROWSER_TOOLS;
   }
 
+  private offlineCamofoxHealth(): CamofoxHealth {
+    return {
+      reachable: false,
+      baseUrl: this.camofoxConfig.baseUrl,
+      source: this.camofoxConfig.source,
+      engine: null,
+      browserRunning: false,
+      activeTabs: 0,
+      activeSessions: 0,
+      containerState: "unknown",
+      error: "disabled in offline/air-gap mode",
+    };
+  }
+
+  private offlineTorStatus(): TorStatus {
+    return {
+      available: false,
+      proxyUrl: "socks5h://127.0.0.1:9050",
+      port: null,
+      source: "disabled in offline/air-gap mode",
+    };
+  }
+
   /** Ensure the `camofox-browser` Docker service is reachable, starting the container if stopped. */
   async ensureCamofoxRunning(signal?: AbortSignal): Promise<CamofoxHealth> {
     signal?.throwIfAborted();
+    if (isOfflineMode(this.env)) return this.offlineCamofoxHealth();
     const initial = await probeCamofoxHealth(this.camofoxConfig, signal);
     if (initial.reachable) return initial;
     if (initial.containerState === "stopped") {
@@ -882,10 +907,13 @@ export class BrowserManager {
 
   async status(signal?: AbortSignal): Promise<BrowserStatusSnapshot> {
     signal?.throwIfAborted();
-    const [camofox, tor] = await Promise.all([
-      probeCamofoxHealth(this.camofoxConfig, signal),
-      abortable(probeTorStatus(this.env), signal),
-    ]);
+    const offline = isOfflineMode(this.env);
+    const [camofox, tor] = offline
+      ? [this.offlineCamofoxHealth(), this.offlineTorStatus()]
+      : await Promise.all([
+          probeCamofoxHealth(this.camofoxConfig, signal),
+          abortable(probeTorStatus(this.env), signal),
+        ]);
     if (
       this.activeLocal &&
       this.activeChild &&
@@ -918,7 +946,9 @@ export class BrowserManager {
     scope: "local-browser-launch";
     camofoxRouting: CamofoxRouting;
   }> {
-    const tor = await abortable(probeTorStatus(this.env), signal);
+    const tor = isOfflineMode(this.env)
+      ? this.offlineTorStatus()
+      : await abortable(probeTorStatus(this.env), signal);
     signal?.throwIfAborted();
     if (enabled) {
       this.networkMode = "tor";
@@ -990,7 +1020,9 @@ export class BrowserManager {
     let proxyUrl =
       options.proxyUrl !== undefined ? options.proxyUrl : this.proxyUrl;
     if (networkMode === "tor" && !proxyUrl) {
-      const tor = await abortable(probeTorStatus(this.env), signal);
+      const tor = isOfflineMode(this.env)
+      ? this.offlineTorStatus()
+      : await abortable(probeTorStatus(this.env), signal);
       proxyUrl = tor.proxyUrl;
     }
     this.networkMode = networkMode;
