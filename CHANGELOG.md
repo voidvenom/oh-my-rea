@@ -4,6 +4,16 @@ This project uses the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) f
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-04
+
+### Added
+
+- Offline report bundles verify artifacts locally. Commands `/report manifest`, `bundle` and `verify` write an `omr-report-manifest/v1` SHA-256 manifest, verification needs no REA, and exports write a sidecar.
+- Token usage splits provider counts from ~ estimates. Reports in `/budget`, `/context`, `/report` and the TUI show prompt-cache read/write tokens, hit rate and USD savings while keeping `usage.json` at `schema: 1`.
+- REA compatibility gate checks server version and tools. Reports appear in `/doctor` (`omr-rea-compat/v1`, `>=6.0.0 <8.0.0`) with `OMR_REA_COMPAT=warn|strict|off`, `OMR_REA_EXPECTED_VERSION` and `OMR_REA_EXPECTED_CATALOG_DIGEST`.
+- `omr update` detects npm, bun, pnpm, yarn, checkout and `npx` installs and updates with the matching manager; `omr update --check` only reports.
+- Air-gap mode (`--offline` / `--airgap`, `OMR_OFFLINE`, `/offline [on|off|status] [--save]`, `createRuntime({ offline: true })`) limits omr to loopback endpoints: no registry checks, models.dev, cloud provider catalogs, proxies, remote browsing or network REA tools, and blocked attempts are never billed. The setting is saved in `omr.json` and restored by `/resume`.
+
 ## [0.10.1] - 2026-12-04
 
 ### Fixed
